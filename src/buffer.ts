@@ -7,11 +7,14 @@ import type {
   AddMessageInput,
   AddPlanStepInput,
   AddToolResultInput,
+  BudgetDecision,
+  BudgetPlan,
   CompositeWeights,
   ContextGuardOptions,
   ContextItem,
   EmbeddingProvider,
   EvictionRecord,
+  ExportOptions,
   ExportReport,
   FileChunkItem,
   GuardStats,
@@ -20,6 +23,7 @@ import type {
   MessageItem,
   MessageRole,
   ModelFamily,
+  PinOptions,
   PlanStepItem,
   PlanStepStatus,
   ResolvedContextGuardOptions,
@@ -39,7 +43,7 @@ import {
   createBuiltInStrategies,
 } from "./scoring/registry.js";
 import { DEFAULT_COMPOSITE_WEIGHTS } from "./scoring/composite.js";
-import { clamp01, itemLabel } from "./scoring/utils.js";
+import { clamp01, createWordMatcher, itemLabel } from "./scoring/utils.js";
 import {
   STATE_VERSION,
   migrateState,
@@ -72,8 +76,21 @@ interface TrimResult {
   readonly dropped: readonly EvictionRecord[];
 }
 
-/** Worst-first order: low score, then older, then id. Fully deterministic. */
+/** Validate a caller-supplied eviction priority. */
+function assertPriority(priority: number): void {
+  if (typeof priority !== "number" || !Number.isFinite(priority)) {
+    throw new InvalidItemError("Item priority must be a finite number.");
+  }
+}
+
+/**
+ * Worst-first order: lower priority, then lower score, then older, then id.
+ * Fully deterministic.
+ */
 function compareWorstFirst(a: RankedItem, b: RankedItem): number {
+  const priorityA = a.item.priority ?? 0;
+  const priorityB = b.item.priority ?? 0;
+  if (priorityA !== priorityB) return priorityA - priorityB;
   if (a.explanation.total !== b.explanation.total) return a.explanation.total - b.explanation.total;
   if (a.item.seq !== b.item.seq) return a.item.seq - b.item.seq;
   if (a.item.id === b.item.id) return 0;
@@ -108,6 +125,7 @@ export class ContextGuard {
   readonly #idFactory: () => string;
   readonly #now: () => number;
   readonly #weights: Required<CompositeWeights>;
+  readonly #deferTrim: boolean;
   readonly #strategyOptions: Readonly<Record<string, unknown>>;
   readonly #summarizer: ContextGuardOptions["summarizer"];
   readonly #embedder: EmbeddingProvider | undefined;
@@ -148,6 +166,7 @@ export class ContextGuard {
 
     this.#maxTokens = options.maxTokens;
     this.#maxItems = maxItems;
+    this.#deferTrim = options.deferTrim === true;
     this.#model = model;
     this.#estimator = options.tokenizer ?? createHeuristicEstimator({ model });
     this.#idFactory = options.idFactory ?? defaultIdFactory;
@@ -221,6 +240,7 @@ export class ContextGuard {
     return {
       maxTokens: this.#maxTokens,
       maxItems: this.#maxItems,
+      deferTrim: this.#deferTrim,
       strategy: this.#strategy.name,
       model: this.#model,
       estimator: this.#estimator.name,
@@ -296,13 +316,14 @@ export class ContextGuard {
     if (!MESSAGE_ROLES.has(input.role)) {
       throw new InvalidItemError(`Message role must be system, user, assistant or tool, got "${String(input.role)}".`);
     }
-    const base = this.#base(input.id, input.pinned, input.meta);
+    const base = this.#base(input.id, input.pinned, input.meta, input.priority);
     const item: MessageItem = {
       kind: "message",
       id: base.id,
       seq: base.seq,
       tokens: 0,
       pinned: base.pinned,
+      priority: base.priority,
       meta: base.meta,
       role: input.role,
       content: input.content,
@@ -322,13 +343,14 @@ export class ContextGuard {
       throw new InvalidItemError("File path must be a non-empty string.");
     }
     if (typeof input.content !== "string") throw new InvalidItemError("File content must be a string.");
-    const base = this.#base(input.id, input.pinned, input.meta);
+    const base = this.#base(input.id, input.pinned, input.meta, input.priority);
     const item: FileChunkItem = {
       kind: "file",
       id: base.id,
       seq: base.seq,
       tokens: 0,
       pinned: base.pinned,
+      priority: base.priority,
       meta: base.meta,
       path: input.path,
       content: input.content,
@@ -350,13 +372,14 @@ export class ContextGuard {
       throw new InvalidItemError("Tool name must be a non-empty string.");
     }
     if (typeof input.content !== "string") throw new InvalidItemError("Tool result content must be a string.");
-    const base = this.#base(input.id, input.pinned, input.meta);
+    const base = this.#base(input.id, input.pinned, input.meta, input.priority);
     const item: ToolResultItem = {
       kind: "tool-result",
       id: base.id,
       seq: base.seq,
       tokens: 0,
       pinned: base.pinned,
+      priority: base.priority,
       meta: base.meta,
       tool: input.tool,
       content: input.content,
@@ -376,7 +399,7 @@ export class ContextGuard {
     if (input.status !== undefined && !PLAN_STATUSES.has(input.status)) {
       throw new InvalidItemError(`Plan status must be pending, active or done, got "${String(input.status)}".`);
     }
-    const base = this.#base(input.id, input.pinned, input.meta);
+    const base = this.#base(input.id, input.pinned, input.meta, input.priority);
     const step = input.step ?? this.#items.filter((item) => item.kind === "plan-step").length + 1;
     if (!Number.isInteger(step) || step < 1) {
       throw new InvalidItemError("Plan step number must be a positive integer.");
@@ -387,6 +410,7 @@ export class ContextGuard {
       seq: base.seq,
       tokens: 0,
       pinned: base.pinned,
+      priority: base.priority,
       meta: base.meta,
       step,
       content: input.content,
@@ -395,10 +419,16 @@ export class ContextGuard {
     return this.#insertWithTokens(item) as PlanStepItem;
   }
 
-  #base(id: string | undefined, pinned: boolean | undefined, meta: Record<string, unknown> | undefined): {
+  #base(
+    id: string | undefined,
+    pinned: boolean | undefined,
+    meta: Record<string, unknown> | undefined,
+    priority: number | undefined,
+  ): {
     id: string;
     seq: number;
     pinned: boolean;
+    priority: number;
     meta: Record<string, unknown>;
   } {
     if (id !== undefined && (typeof id !== "string" || id.trim().length === 0)) {
@@ -407,6 +437,7 @@ export class ContextGuard {
     if (id !== undefined && this.#items.some((item) => item.id === id)) {
       throw new InvalidItemError(`Duplicate item id "${id}".`);
     }
+    if (priority !== undefined) assertPriority(priority);
     const seq = this.#now();
     if (!Number.isFinite(seq)) throw new InvalidItemError("Clock returned a non-finite sequence number.");
     this.#clock = Math.max(this.#clock, seq);
@@ -414,6 +445,7 @@ export class ContextGuard {
       id: id ?? this.#idFactory(),
       seq,
       pinned: pinned === true,
+      priority: priority ?? 0,
       meta: meta ? { ...meta } : {},
     };
   }
@@ -432,11 +464,63 @@ export class ContextGuard {
    * @param id - Item id.
    * @returns `true` when an item was pinned.
    */
-  pin(id: string): boolean {
+  pin(id: string, options: PinOptions = {}): boolean {
     const item = this.get(id);
     if (!item) return false;
+    if (options.priority !== undefined) {
+      assertPriority(options.priority);
+      item.priority = options.priority;
+    }
     item.pinned = true;
     return true;
+  }
+
+  /**
+   * Change the eviction priority of an item.
+   *
+   * Higher priority means the item is dropped later. Pinned items are never
+   * evicted, so priority has no effect on them.
+   *
+   * @param id - Item id.
+   * @param priority - Finite number. Default priority is `0`.
+   * @returns `true` when an item was updated.
+   */
+  setPriority(id: string, priority: number): boolean {
+    assertPriority(priority);
+    const item = this.get(id);
+    if (!item) return false;
+    item.priority = priority;
+    return true;
+  }
+
+  /**
+   * Append text to a message, file excerpt or tool result, and recount tokens.
+   *
+   * This is the streaming-friendly helper: call it for each delta instead of
+   * rebuilding the item. When a summarizer is configured, trimming waits for
+   * the next compaction; otherwise the item is trimmed immediately.
+   *
+   * @param id - Item id.
+   * @param delta - Text to append. Empty text is a no-op.
+   * @returns The updated item, or `undefined` when the id is unknown or the
+   * item was evicted by the append.
+   */
+  appendText(id: string, delta: string): ContextItem | undefined {
+    if (typeof delta !== "string") throw new InvalidItemError("Appended text must be a string.");
+    const item = this.get(id);
+    if (!item) return undefined;
+    if (item.kind === "plan-step") {
+      throw new InvalidItemError("Plan steps do not support appendText; add a new step instead.");
+    }
+    if (delta.length === 0) return item;
+    const content = item.content + delta;
+    const updated = { ...item, content } as ContextItem;
+    const tokens = estimateItemTokens(this.#estimator, updated);
+    const index = this.#items.findIndex((candidate) => candidate.id === id);
+    if (index === -1) return undefined;
+    this.#items[index] = { ...updated, tokens } as ContextItem;
+    if (!this.#summarizer) this.#pruneOnAdd();
+    return this.get(id);
   }
 
   /**
@@ -461,12 +545,17 @@ export class ContextGuard {
    * @param query - One or more matchers. All supplied matchers must match.
    * @returns Number of newly pinned items.
    */
-  pinMatching(query: { path?: string; symbol?: string; term?: string } | ((item: ContextItem) => boolean)): number {
+  pinMatching(
+    query: { path?: string; symbol?: string; term?: string } | ((item: ContextItem) => boolean),
+    options: PinOptions = {},
+  ): number {
+    if (options.priority !== undefined) assertPriority(options.priority);
     const predicate = typeof query === "function" ? query : this.#matcher(query);
     let pinned = 0;
     for (const item of this.#items) {
       if (!item.pinned && predicate(item)) {
         item.pinned = true;
+        if (options.priority !== undefined) item.priority = options.priority;
         pinned += 1;
       }
     }
@@ -475,19 +564,19 @@ export class ContextGuard {
 
   #matcher(query: { path?: string; symbol?: string; term?: string }): (item: ContextItem) => boolean {
     const path = query.path?.replace(/\\/g, "/").replace(/^\.?\//, "").toLowerCase();
-    const symbol = query.symbol?.toLowerCase();
-    const term = query.term?.toLowerCase();
+    const symbolMatcher = query.symbol ? createWordMatcher(query.symbol) : undefined;
+    const termMatcher = query.term ? createWordMatcher(query.term) : undefined;
     return (item: ContextItem) => {
       const text = `${item.kind === "file" ? item.path : ""}\n${item.content}\n${
         item.kind === "file" ? (item.symbol ?? "") : ""
-      }\n${item.kind === "tool-result" ? item.tool : ""}`.toLowerCase();
+      }\n${item.kind === "tool-result" ? item.tool : ""}`;
       if (path) {
         const itemPath = item.kind === "file" ? item.path.replace(/\\/g, "/").replace(/^\.?\//, "").toLowerCase() : "";
         if (!itemPath || !(itemPath === path || itemPath.endsWith(`/${path}`))) return false;
       }
-      if (symbol && !new RegExp(`(^|[^\\w$])${escapeLower(symbol)}([^\\w$]|$)`).test(`${text}`)) return false;
-      if (term && !text.includes(term)) return false;
-      return Boolean(path || symbol || term);
+      if (symbolMatcher && !symbolMatcher(text)) return false;
+      if (termMatcher && !termMatcher(text)) return false;
+      return Boolean(path || symbolMatcher || termMatcher);
     };
   }
 
@@ -619,11 +708,68 @@ export class ContextGuard {
    * {@link ContextGuard.compact} for that. The report includes every eviction
    * recorded since {@link ContextGuard.clearEvictionLog}.
    */
-  exportWithReport(): ExportReport {
+  exportWithReport(options: ExportOptions = {}): ExportReport {
     this.#warnings = [];
     const trim = this.#trim("export");
     const items = this.#items.filter((item) => trim.keptIds.has(item.id));
-    return this.#buildReport(items, [...this.#pending, ...trim.dropped]);
+    const report = this.#buildReport(items, [...this.#pending, ...trim.dropped]);
+    if (options.consumeEvictions === true) this.#pending = [];
+    return report;
+  }
+
+  /**
+   * Dry-run the budget: show what an export would keep and drop, and why.
+   * The buffer and the eviction log do not change.
+   *
+   * @returns One decision per held item plus token and item accounting.
+   */
+  explainBudget(): BudgetPlan {
+    const trim = this.#trim("export");
+    const ctx = this.#scoreContext();
+    const droppedById = new Map(trim.dropped.map((record) => [record.id, record]));
+    let keptTokens = 0;
+    let pinnedTokens = 0;
+    const decisions: BudgetDecision[] = this.#items.map((item) => {
+      const explanation = this.#explain(item, ctx);
+      const record = droppedById.get(item.id);
+      if (!record) {
+        keptTokens += item.tokens;
+        if (item.pinned) pinnedTokens += item.tokens;
+      }
+      return {
+        id: item.id,
+        kind: item.kind,
+        label: itemLabel(item),
+        tokens: item.tokens,
+        score: record?.score ?? explanation.total,
+        parts: record?.parts ?? explanation.parts,
+        priority: item.priority ?? 0,
+        pinned: item.pinned,
+        decision: record ? "drop" : "keep",
+        reason: record?.reason ?? "fits",
+      };
+    });
+    const included = decisions.length - trim.dropped.length;
+    return {
+      items: decisions,
+      keep: decisions.filter((decision) => decision.decision === "keep").map((decision) => decision.id),
+      drop: decisions.filter((decision) => decision.decision === "drop").map((decision) => decision.id),
+      tokens: {
+        budget: this.#maxTokens,
+        used: keptTokens,
+        pinned: pinnedTokens,
+        dropped: trim.dropped.reduce((sum, record) => sum + record.tokens, 0),
+        overflow: Math.max(0, keptTokens - this.#maxTokens),
+        estimator: this.#estimator.name,
+      },
+      itemCount: {
+        limit: Number.isFinite(this.#maxItems) ? this.#maxItems : included,
+        included,
+        dropped: trim.dropped.length,
+      },
+      strategy: this.#strategy.name,
+      model: this.#model,
+    };
   }
 
   /**
@@ -640,14 +786,15 @@ export class ContextGuard {
    * Async export with report. When a summarizer is configured, the buffer is
    * compacted first, so dropped items are replaced by one summary item.
    */
-  async exportWithReportAsync(): Promise<ExportReport> {
+  async exportWithReportAsync(options: ExportOptions = {}): Promise<ExportReport> {
     await this.#prepare();
     if (this.#summarizer) {
       const preparedWarnings = [...this.#warnings];
       const report = await this.compactAsync();
+      if (options.consumeEvictions === true) this.#pending = [];
       return { ...report, warnings: [...new Set([...preparedWarnings, ...report.warnings])] };
     }
-    return this.exportWithReport();
+    return this.exportWithReport(options);
   }
 
   /**
@@ -731,13 +878,14 @@ export class ContextGuard {
   }
 
   #insertSummary(content: string, pinned: boolean, meta: Record<string, unknown>): MessageItem {
-    const base = this.#base(undefined, pinned, meta);
+    const base = this.#base(undefined, pinned, meta, 0);
     const item: MessageItem = {
       kind: "message",
       id: base.id,
       seq: base.seq,
       tokens: 0,
       pinned: base.pinned,
+      priority: base.priority,
       meta: base.meta,
       role: "system",
       content: `Conversation summary:\n${content}`,
@@ -793,7 +941,8 @@ export class ContextGuard {
    *
    * Algorithm:
    * 1. Pinned items are always kept.
-   * 2. Non-pinned items are ranked worst-first by score, then age, then id.
+   * 2. Non-pinned items are ranked worst-first by priority, then score, then
+   *    age, then id.
    * 3. Items are removed from the worst end until both limits are satisfied.
    * 4. If pinned items alone exceed the budget, they stay and the report shows
    *    the overflow.
@@ -836,6 +985,7 @@ export class ContextGuard {
   }
 
   #pruneOnAdd(): void {
+    if (this.#deferTrim) return;
     const trim = this.#trim("add");
     this.#applyDrops(trim.droppedItems, trim.dropped);
   }
@@ -861,6 +1011,13 @@ export class ContextGuard {
     const used = items.reduce((sum, item) => sum + item.tokens, 0);
     const pinnedTokens = items.reduce((sum, item) => (item.pinned ? sum + item.tokens : sum), 0);
     const droppedTokens = dropped.reduce((sum, record) => sum + record.tokens, 0);
+    const droppedByReason: Record<EvictionRecord["reason"], number> = {
+      "token-budget": 0,
+      "item-limit": 0,
+      manual: 0,
+      "replaced-by-summary": 0,
+    };
+    for (const record of dropped) droppedByReason[record.reason] += 1;
     return {
       items,
       dropped,
@@ -881,6 +1038,7 @@ export class ContextGuard {
       model: this.#model,
       goal: this.#goal,
       ...(summary ? { summary } : {}),
+      droppedByReason,
       warnings: [...this.#warnings],
     };
   }
@@ -916,10 +1074,6 @@ export class ContextGuard {
       ...(Object.keys(this.#extensions).length > 0 ? { extensions: { ...this.#extensions } } : {}),
     };
   }
-}
-
-function escapeLower(value: string): string {
-  return value.replace(/[.*+?^${}()|[\]\\]/g, "\\$&");
 }
 
 /**
