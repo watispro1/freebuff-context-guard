@@ -74,7 +74,18 @@ export class IngestError extends ContextGuardError {
 
 /** CLI usage error, for example a missing flag value or unknown flag. */
 export class CliUsageError extends ContextGuardError {
-  constructor(message: string) {
-    super(message, "ERR_CLI_USAGE");
+  constructor(message: string, code = "ERR_CLI_USAGE") {
+    super(message, code);
+  }
+}
+
+/** A CLI configuration file is missing, unreadable or invalid. */
+export class CliConfigError extends CliUsageError {
+  /** Config source, usually the file path. */
+  readonly source: string;
+
+  constructor(message: string, source: string) {
+    super(`${source}: ${message}`, "ERR_CLI_CONFIG");
+    this.source = source;
   }
 }

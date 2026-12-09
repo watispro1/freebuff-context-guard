@@ -24,6 +24,11 @@ export interface ItemBase {
   readonly seq: number;
   /** Pinned items are never evicted and are always exported, in order. */
   pinned: boolean;
+  /**
+   * Eviction priority. Higher values are dropped later. Default `0`.
+   * Pinned items ignore it because they are never evicted.
+   */
+  priority?: number;
   /** Free-form caller metadata (never interpreted by the library). */
   meta: Record<string, unknown>;
 }
@@ -92,6 +97,8 @@ export interface AddMessageInput {
   name?: string;
   /** Pin the item at creation. */
   pinned?: boolean;
+  /** Eviction priority. Higher is dropped later. Default `0`. */
+  priority?: number;
   /** Custom id. Generated when omitted. */
   id?: string;
   /** Caller metadata. */
@@ -112,6 +119,8 @@ export interface AddFileChunkInput {
   symbol?: string;
   /** Pin the item at creation. */
   pinned?: boolean;
+  /** Eviction priority. Higher is dropped later. Default `0`. */
+  priority?: number;
   /** Custom id. Generated when omitted. */
   id?: string;
   /** Caller metadata. */
@@ -128,6 +137,8 @@ export interface AddToolResultInput {
   isError?: boolean;
   /** Pin the item at creation. */
   pinned?: boolean;
+  /** Eviction priority. Higher is dropped later. Default `0`. */
+  priority?: number;
   /** Custom id. Generated when omitted. */
   id?: string;
   /** Caller metadata. */
@@ -144,10 +155,18 @@ export interface AddPlanStepInput {
   status?: PlanStepStatus;
   /** Pin the item at creation. */
   pinned?: boolean;
+  /** Eviction priority. Higher is dropped later. Default `0`. */
+  priority?: number;
   /** Custom id. Generated when omitted. */
   id?: string;
   /** Caller metadata. */
   meta?: Record<string, unknown>;
+}
+
+/** Options accepted by pin operations. */
+export interface PinOptions {
+  /** Priority to set while pinning. Pinned items are never evicted. */
+  priority?: number;
 }
 
 /** Union of all add inputs, used by {@link ContextGuard.add}. */
@@ -352,8 +371,64 @@ export interface ExportReport {
   readonly goal: string;
   /** Summary item created during this export, when any. */
   readonly summary?: SummaryRecord;
+  /** Number of dropped items per reason. */
+  readonly droppedByReason: Readonly<Record<EvictionReason, number>>;
   /** Non-fatal problems, for example a failed summarizer or embedder. */
   readonly warnings: readonly string[];
+}
+
+/** One per-item decision in a {@link BudgetPlan}. */
+export interface BudgetDecision {
+  /** Item id. */
+  readonly id: string;
+  /** Item kind. */
+  readonly kind: ItemKind;
+  /** Short human-readable label. */
+  readonly label: string;
+  /** Estimated tokens. */
+  readonly tokens: number;
+  /** Strategy score at planning time. */
+  readonly score: number;
+  /** Named score parts when the strategy supports explanations. */
+  readonly parts: Readonly<Record<string, number>>;
+  /** Eviction priority. */
+  readonly priority: number;
+  /** True when the item is pinned. */
+  readonly pinned: boolean;
+  /** What this plan does with the item. */
+  readonly decision: "keep" | "drop";
+  /** Why the item is dropped, or `fits` when it is kept. */
+  readonly reason: EvictionReason | "fits";
+}
+
+/**
+ * Dry-run result from {@link ContextGuard.explainBudget}. It shows what an
+ * export would keep, drop and why, without changing the buffer.
+ */
+export interface BudgetPlan {
+  /** One decision per held item, in insertion order. */
+  readonly items: readonly BudgetDecision[];
+  /** Ids that would be exported. */
+  readonly keep: readonly string[];
+  /** Ids that would be dropped. */
+  readonly drop: readonly string[];
+  /** Token accounting for this plan. */
+  readonly tokens: TokenAccounting;
+  /** Item accounting for this plan. */
+  readonly itemCount: ItemAccounting;
+  /** Strategy name used for the plan. */
+  readonly strategy: string;
+  /** Model family used by the estimator. */
+  readonly model: ModelFamily;
+}
+
+/** Options for {@link ContextGuard.exportWithReport}. */
+export interface ExportOptions {
+  /**
+   * Clear the eviction log after this report. Default `false`.
+   * Set it when the report is the only reader of the log.
+   */
+  consumeEvictions?: boolean;
 }
 
 /** Options accepted by the {@link ContextGuard} constructor. */
@@ -362,6 +437,12 @@ export interface ContextGuardOptions {
   maxTokens: number;
   /** Maximum number of exported items. Defaults to `Infinity`. */
   maxItems?: number;
+  /**
+   * Do not trim while items are added or the budget changes. Trimming then
+   * happens in `export*()` and `compact*()`. Use this when items must be
+   * pinned after ingestion. Not persisted by `serialize()`. Default `false`.
+   */
+  deferTrim?: boolean;
   /** Strategy name or instance. Defaults to `recency-role`. */
   strategy?: string | ScoringStrategy;
   /** Model family for the built-in token profile. Defaults to `generic`. */
@@ -394,6 +475,8 @@ export interface ResolvedContextGuardOptions {
   readonly maxTokens: number;
   /** Item limit. */
   readonly maxItems: number;
+  /** True when add-time trimming is disabled. */
+  readonly deferTrim: boolean;
   /** Active strategy name. */
   readonly strategy: string;
   /** Active model family. */
