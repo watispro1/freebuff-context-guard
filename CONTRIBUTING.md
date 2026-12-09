@@ -21,9 +21,10 @@ that way. Dev-only tools (TypeScript, tsup, vitest, gpt-tokenizer) are fine.
 - Do not throw on normal eviction paths. Report through `ExportReport`.
 - Add a test for every behavior change. Run `npm run verify` before you open a
   pull request.
-- Keep the eviction order deterministic: score, then `seq`, then `id`.
-- Do not add a runtime dependency without a strong reason and a note in the
-  README.
+- Keep the eviction order deterministic: `priority`, then score, then `seq`,
+  then `id`.
+- Update `CHANGELOG.md` and the README when the public API or the CLI changes.
+- Do not add a runtime dependency. The package must stay dependency-free.
 
 ## Commit messages
 
