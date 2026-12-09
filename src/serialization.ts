@@ -142,6 +142,7 @@ export function normalizePersistedItem(raw: unknown, index: number): ContextItem
   const seq = asNumber(raw.seq) ?? index;
   const id = typeof raw.id === "string" && raw.id.length > 0 ? raw.id : `restored-${index + 1}`;
   const pinned = raw.pinned === true;
+  const priority = asNumber(raw.priority) ?? 0;
   const meta = asMeta(raw.meta);
 
   switch (kind) {
@@ -155,6 +156,7 @@ export function normalizePersistedItem(raw: unknown, index: number): ContextItem
         tokens,
         seq,
         pinned,
+        priority,
         meta,
         path: typeof raw.path === "string" ? raw.path : asString(raw.file) || "unknown",
         content,
@@ -171,6 +173,7 @@ export function normalizePersistedItem(raw: unknown, index: number): ContextItem
         tokens,
         seq,
         pinned,
+        priority,
         meta,
         tool: typeof raw.tool === "string" ? raw.tool : asString(raw.name) || "tool",
         content,
@@ -187,6 +190,7 @@ export function normalizePersistedItem(raw: unknown, index: number): ContextItem
         tokens,
         seq,
         pinned,
+        priority,
         meta,
         step: asNumber(raw.step) ?? index + 1,
         content,
@@ -201,6 +205,7 @@ export function normalizePersistedItem(raw: unknown, index: number): ContextItem
         tokens,
         seq,
         pinned,
+        priority,
         meta,
         role: normalizeRole(raw, kind),
         content,
@@ -327,7 +332,8 @@ export function parseState(json: string, migrateOptions: MigrateOptions = {}): S
 }
 
 /**
- * Merge persisted options with caller overrides.
+ * Check that a state can be restored with the given overrides.
+ * Returns a merged options object for the guard constructor.
  *
  * @param state - Migrated state.
  * @param overrides - Caller overrides that win over persisted options.
