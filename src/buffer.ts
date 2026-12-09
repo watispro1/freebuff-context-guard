@@ -1,0 +1,936 @@
+/**
+ * The bounded context buffer.
+ */
+import type {
+  AddFileChunkInput,
+  AddItemInput,
+  AddMessageInput,
+  AddPlanStepInput,
+  AddToolResultInput,
+  CompositeWeights,
+  ContextGuardOptions,
+  ContextItem,
+  EmbeddingProvider,
+  EvictionRecord,
+  ExportReport,
+  FileChunkItem,
+  GuardStats,
+  ImportanceSpec,
+  ItemKind,
+  MessageItem,
+  MessageRole,
+  ModelFamily,
+  PlanStepItem,
+  PlanStepStatus,
+  ResolvedContextGuardOptions,
+  ScoreContext,
+  ScoreExplanation,
+  ScoringStrategy,
+  SummarizeRequest,
+  SummaryRecord,
+  TokenEstimator,
+  ToolResultItem,
+} from "./types.js";
+import { InvalidBudgetError, InvalidItemError, StrategyConfigurationError } from "./errors.js";
+import { MODEL_FAMILIES, createHeuristicEstimator, estimateItemTokens } from "./tokens.js";
+import {
+  DEFAULT_STRATEGY_NAME,
+  StrategyRegistry,
+  createBuiltInStrategies,
+} from "./scoring/registry.js";
+import { DEFAULT_COMPOSITE_WEIGHTS } from "./scoring/composite.js";
+import { clamp01, itemLabel } from "./scoring/utils.js";
+import {
+  STATE_VERSION,
+  migrateState,
+  parseState,
+  stateToGuardOptions,
+  type SerializedGuardState,
+} from "./serialization.js";
+
+/** Roles accepted for message items. */
+const MESSAGE_ROLES: ReadonlySet<MessageRole> = new Set(["system", "user", "assistant", "tool"]);
+/** Plan statuses accepted for plan items. */
+const PLAN_STATUSES: ReadonlySet<PlanStepStatus> = new Set(["pending", "active", "done"]);
+
+let idCounter = 0;
+
+/** Default id generator: unique per process without any dependency. */
+function defaultIdFactory(): string {
+  idCounter += 1;
+  return `cg_${idCounter.toString(36)}_${Math.random().toString(36).slice(2, 8)}`;
+}
+
+interface RankedItem {
+  readonly item: ContextItem;
+  readonly explanation: ScoreExplanation;
+}
+
+interface TrimResult {
+  readonly keptIds: ReadonlySet<string>;
+  readonly droppedItems: readonly ContextItem[];
+  readonly dropped: readonly EvictionRecord[];
+}
+
+/** Worst-first order: low score, then older, then id. Fully deterministic. */
+function compareWorstFirst(a: RankedItem, b: RankedItem): number {
+  if (a.explanation.total !== b.explanation.total) return a.explanation.total - b.explanation.total;
+  if (a.item.seq !== b.item.seq) return a.item.seq - b.item.seq;
+  if (a.item.id === b.item.id) return 0;
+  return a.item.id < b.item.id ? -1 : 1;
+}
+
+/**
+ * Budget-bounded working context for AI coding agents.
+ *
+ * The guard holds four kinds of typed items, keeps them inside a token budget
+ * and an item limit, and evicts the lowest-scoring items first. Pinned items
+ * are never evicted.
+ *
+ * ```ts
+ * const guard = new ContextGuard({ maxTokens: 4000, strategy: "recency-role" });
+ * guard.addMessage({ role: "system", content: "You are a coding agent.", pinned: true });
+ * guard.addMessage({ role: "user", content: "Fix the failing test." });
+ * const messages = toChatMessages(guard.export());
+ * ```
+ *
+ * Trimming is deterministic and synchronous. Only summarization and embedding
+ * providers are async.
+ */
+export class ContextGuard {
+  /** Strategy registry for this guard. Add custom strategies here. */
+  readonly strategies: StrategyRegistry;
+
+  #maxTokens: number;
+  #maxItems: number;
+  #estimator: TokenEstimator;
+  readonly #model: ModelFamily;
+  readonly #idFactory: () => string;
+  readonly #now: () => number;
+  readonly #weights: Required<CompositeWeights>;
+  readonly #strategyOptions: Readonly<Record<string, unknown>>;
+  readonly #summarizer: ContextGuardOptions["summarizer"];
+  readonly #embedder: EmbeddingProvider | undefined;
+  readonly #createdAt: string;
+
+  #items: ContextItem[] = [];
+  #pending: EvictionRecord[] = [];
+  #summaries: SummaryRecord[] = [];
+  #extensions: Record<string, unknown> = {};
+  #warnings: string[] = [];
+  #clock = 0;
+  #goal: string;
+  #importance: ImportanceSpec;
+  #strategy: ScoringStrategy;
+
+  /**
+   * Create a guard.
+   *
+   * @param options - Budget, strategy, tokenizer and optional callbacks.
+   * @throws {@link InvalidBudgetError} for a non-positive or non-finite budget.
+   * @throws {@link StrategyConfigurationError} for an invalid strategy.
+   */
+  constructor(options: ContextGuardOptions) {
+    if (!options || typeof options !== "object") {
+      throw new InvalidBudgetError("ContextGuard needs an options object with `maxTokens`.");
+    }
+    if (!Number.isFinite(options.maxTokens) || options.maxTokens <= 0) {
+      throw new InvalidBudgetError(`maxTokens must be a positive finite number, got ${String(options.maxTokens)}.`);
+    }
+    const maxItems = options.maxItems ?? Number.POSITIVE_INFINITY;
+    if (maxItems !== Number.POSITIVE_INFINITY && (!Number.isFinite(maxItems) || maxItems < 1 || !Number.isInteger(maxItems))) {
+      throw new InvalidBudgetError(`maxItems must be a positive integer or omitted, got ${String(options.maxItems)}.`);
+    }
+    const model = options.model ?? "generic";
+    if (!MODEL_FAMILIES.includes(model)) {
+      throw new InvalidItemError(`Unknown model family "${String(options.model)}".`);
+    }
+
+    this.#maxTokens = options.maxTokens;
+    this.#maxItems = maxItems;
+    this.#model = model;
+    this.#estimator = options.tokenizer ?? createHeuristicEstimator({ model });
+    this.#idFactory = options.idFactory ?? defaultIdFactory;
+    this.#now = options.now ?? (() => {
+      this.#clock += 1;
+      return this.#clock;
+    });
+    this.#goal = options.goal ?? "";
+    this.#importance = options.importance ?? {};
+    this.#weights = { ...DEFAULT_COMPOSITE_WEIGHTS, ...options.weights };
+    this.#strategyOptions = options.strategyOptions ?? {};
+    this.#summarizer = options.summarizer;
+    this.#embedder = options.embedder;
+    this.#createdAt = new Date().toISOString();
+
+    const builtIns = createBuiltInStrategies({
+      weights: this.#weights,
+      embedder: this.#embedder,
+      semanticDimensions: typeof this.#strategyOptions.semanticDimensions === "number"
+        ? this.#strategyOptions.semanticDimensions
+        : undefined,
+    });
+    this.strategies = new StrategyRegistry([...builtIns, ...(options.strategies ?? [])]);
+    this.#strategy = this.strategies.resolve(options.strategy ?? DEFAULT_STRATEGY_NAME);
+  }
+
+  /**
+   * Restore a guard from parsed or serialized state.
+   *
+   * Function options (summarizer, embedder, id factory) cannot be persisted,
+   * so pass them in `overrides`. Stored token counts are recomputed with the
+   * active estimator so that the budget stays consistent.
+   *
+   * @param input - State object or JSON string.
+   * @param overrides - Options that win over the persisted values.
+   * @throws {@link StateMigrationError} when the state cannot be migrated.
+   */
+  static fromState(input: unknown, overrides: Partial<ContextGuardOptions> = {}): ContextGuard {
+    const state = migrateState(input);
+    const guard = new ContextGuard(stateToGuardOptions(state, overrides));
+    guard.#restore(state);
+    return guard;
+  }
+
+  /**
+   * Restore a guard from a JSON string produced by {@link ContextGuard.serialize}.
+   *
+   * @param json - Serialized state.
+   * @param overrides - Options that win over the persisted values.
+   */
+  static fromJSON(json: string, overrides: Partial<ContextGuardOptions> = {}): ContextGuard {
+    const state = parseState(json);
+    const guard = new ContextGuard(stateToGuardOptions(state, overrides));
+    guard.#restore(state);
+    return guard;
+  }
+
+  #restore(state: SerializedGuardState): void {
+    this.#items = state.items.map((item) => {
+      const tokens = estimateItemTokens(this.#estimator, item);
+      return { ...item, tokens } as ContextItem;
+    });
+    this.#clock = Math.max(state.clock, ...this.#items.map((item) => item.seq), 0);
+    this.#pending = state.pending.map((record) => ({ ...record, parts: { ...record.parts } }));
+    this.#summaries = [...state.summaries];
+    this.#extensions = state.extensions ? { ...state.extensions } : {};
+  }
+
+  /** Resolved, read-only view of the active configuration. */
+  get options(): ResolvedContextGuardOptions {
+    return {
+      maxTokens: this.#maxTokens,
+      maxItems: this.#maxItems,
+      strategy: this.#strategy.name,
+      model: this.#model,
+      estimator: this.#estimator.name,
+      goal: this.#goal,
+      importance: this.#importance,
+      weights: this.#weights,
+      strategyOptions: this.#strategyOptions,
+      hasSummarizer: this.#summarizer !== undefined,
+      hasEmbedder: this.#embedder !== undefined,
+    };
+  }
+
+  /** Number of items currently held. */
+  get size(): number {
+    return this.#items.length;
+  }
+
+  /** Estimated tokens currently held, pinned included. */
+  get tokens(): number {
+    return this.#items.reduce((sum, item) => sum + item.tokens, 0);
+  }
+
+  /** Items in insertion order. The array is a copy; items are still mutable by design. */
+  get items(): readonly ContextItem[] {
+    return [...this.#items];
+  }
+
+  /** Summary statistics. */
+  stats(): GuardStats {
+    return {
+      items: this.#items.length,
+      tokens: this.tokens,
+      pinned: this.#items.filter((item) => item.pinned).length,
+      pendingEvictions: this.#pending.length,
+      strategy: this.#strategy.name,
+    };
+  }
+
+  /** Get one item by id. */
+  get(id: string): ContextItem | undefined {
+    return this.#items.find((item) => item.id === id);
+  }
+
+  /**
+   * Add a typed item.
+   *
+   * @param input - Discriminated item input.
+   * @throws {@link InvalidItemError} for missing or invalid fields.
+   */
+  add(input: AddItemInput): ContextItem {
+    switch (input.kind) {
+      case "message":
+        return this.addMessage(input);
+      case "file":
+        return this.addFileChunk(input);
+      case "tool-result":
+        return this.addToolResult(input);
+      case "plan-step":
+        return this.addPlanStep(input);
+      default:
+        throw new InvalidItemError(`Unknown item kind "${String((input as { kind?: unknown }).kind)}".`);
+    }
+  }
+
+  /**
+   * Add a chat message.
+   *
+   * @param input - Role, content and optional pin.
+   */
+  addMessage(input: AddMessageInput): MessageItem {
+    if (!input || typeof input !== "object") throw new InvalidItemError("Message input must be an object.");
+    if (typeof input.content !== "string") throw new InvalidItemError("Message content must be a string.");
+    if (!MESSAGE_ROLES.has(input.role)) {
+      throw new InvalidItemError(`Message role must be system, user, assistant or tool, got "${String(input.role)}".`);
+    }
+    const base = this.#base(input.id, input.pinned, input.meta);
+    const item: MessageItem = {
+      kind: "message",
+      id: base.id,
+      seq: base.seq,
+      tokens: 0,
+      pinned: base.pinned,
+      meta: base.meta,
+      role: input.role,
+      content: input.content,
+      ...(input.name !== undefined ? { name: input.name } : {}),
+    };
+    return this.#insertWithTokens(item) as MessageItem;
+  }
+
+  /**
+   * Add a file excerpt.
+   *
+   * @param input - Path, excerpt and optional pin.
+   */
+  addFileChunk(input: AddFileChunkInput): FileChunkItem {
+    if (!input || typeof input !== "object") throw new InvalidItemError("File input must be an object.");
+    if (typeof input.path !== "string" || input.path.trim().length === 0) {
+      throw new InvalidItemError("File path must be a non-empty string.");
+    }
+    if (typeof input.content !== "string") throw new InvalidItemError("File content must be a string.");
+    const base = this.#base(input.id, input.pinned, input.meta);
+    const item: FileChunkItem = {
+      kind: "file",
+      id: base.id,
+      seq: base.seq,
+      tokens: 0,
+      pinned: base.pinned,
+      meta: base.meta,
+      path: input.path,
+      content: input.content,
+      ...(input.startLine !== undefined ? { startLine: input.startLine } : {}),
+      ...(input.endLine !== undefined ? { endLine: input.endLine } : {}),
+      ...(input.symbol !== undefined ? { symbol: input.symbol } : {}),
+    };
+    return this.#insertWithTokens(item) as FileChunkItem;
+  }
+
+  /**
+   * Add a tool result.
+   *
+   * @param input - Tool name, output and optional pin.
+   */
+  addToolResult(input: AddToolResultInput): ToolResultItem {
+    if (!input || typeof input !== "object") throw new InvalidItemError("Tool result input must be an object.");
+    if (typeof input.tool !== "string" || input.tool.trim().length === 0) {
+      throw new InvalidItemError("Tool name must be a non-empty string.");
+    }
+    if (typeof input.content !== "string") throw new InvalidItemError("Tool result content must be a string.");
+    const base = this.#base(input.id, input.pinned, input.meta);
+    const item: ToolResultItem = {
+      kind: "tool-result",
+      id: base.id,
+      seq: base.seq,
+      tokens: 0,
+      pinned: base.pinned,
+      meta: base.meta,
+      tool: input.tool,
+      content: input.content,
+      ...(input.isError !== undefined ? { isError: input.isError } : {}),
+    };
+    return this.#insertWithTokens(item) as ToolResultItem;
+  }
+
+  /**
+   * Add a plan step. The step number defaults to the current plan length + 1.
+   *
+   * @param input - Step text and optional status.
+   */
+  addPlanStep(input: AddPlanStepInput): PlanStepItem {
+    if (!input || typeof input !== "object") throw new InvalidItemError("Plan step input must be an object.");
+    if (typeof input.content !== "string") throw new InvalidItemError("Plan step content must be a string.");
+    if (input.status !== undefined && !PLAN_STATUSES.has(input.status)) {
+      throw new InvalidItemError(`Plan status must be pending, active or done, got "${String(input.status)}".`);
+    }
+    const base = this.#base(input.id, input.pinned, input.meta);
+    const step = input.step ?? this.#items.filter((item) => item.kind === "plan-step").length + 1;
+    if (!Number.isInteger(step) || step < 1) {
+      throw new InvalidItemError("Plan step number must be a positive integer.");
+    }
+    const item: PlanStepItem = {
+      kind: "plan-step",
+      id: base.id,
+      seq: base.seq,
+      tokens: 0,
+      pinned: base.pinned,
+      meta: base.meta,
+      step,
+      content: input.content,
+      ...(input.status !== undefined ? { status: input.status } : {}),
+    };
+    return this.#insertWithTokens(item) as PlanStepItem;
+  }
+
+  #base(id: string | undefined, pinned: boolean | undefined, meta: Record<string, unknown> | undefined): {
+    id: string;
+    seq: number;
+    pinned: boolean;
+    meta: Record<string, unknown>;
+  } {
+    if (id !== undefined && (typeof id !== "string" || id.trim().length === 0)) {
+      throw new InvalidItemError("Item id must be a non-empty string when provided.");
+    }
+    if (id !== undefined && this.#items.some((item) => item.id === id)) {
+      throw new InvalidItemError(`Duplicate item id "${id}".`);
+    }
+    const seq = this.#now();
+    if (!Number.isFinite(seq)) throw new InvalidItemError("Clock returned a non-finite sequence number.");
+    this.#clock = Math.max(this.#clock, seq);
+    return {
+      id: id ?? this.#idFactory(),
+      seq,
+      pinned: pinned === true,
+      meta: meta ? { ...meta } : {},
+    };
+  }
+
+  #insertWithTokens(item: ContextItem): ContextItem {
+    const withTokens = { ...item, tokens: estimateItemTokens(this.#estimator, item) } as ContextItem;
+    this.#items.push(withTokens);
+    if (!this.#summarizer) this.#pruneOnAdd();
+    return withTokens;
+  }
+
+  /**
+   * Pin an item. Pinned items are never evicted and are always exported, in
+   * insertion order.
+   *
+   * @param id - Item id.
+   * @returns `true` when an item was pinned.
+   */
+  pin(id: string): boolean {
+    const item = this.get(id);
+    if (!item) return false;
+    item.pinned = true;
+    return true;
+  }
+
+  /**
+   * Unpin an item.
+   *
+   * @param id - Item id.
+   * @returns `true` when an item was unpinned.
+   */
+  unpin(id: string): boolean {
+    const item = this.get(id);
+    if (!item) return false;
+    item.pinned = false;
+    return true;
+  }
+
+  /**
+   * Pin every item that matches a path, symbol or term.
+   *
+   * Path matches compare the item path; symbols and terms match item text with
+   * word boundaries. Matching is case-insensitive.
+   *
+   * @param query - One or more matchers. All supplied matchers must match.
+   * @returns Number of newly pinned items.
+   */
+  pinMatching(query: { path?: string; symbol?: string; term?: string } | ((item: ContextItem) => boolean)): number {
+    const predicate = typeof query === "function" ? query : this.#matcher(query);
+    let pinned = 0;
+    for (const item of this.#items) {
+      if (!item.pinned && predicate(item)) {
+        item.pinned = true;
+        pinned += 1;
+      }
+    }
+    return pinned;
+  }
+
+  #matcher(query: { path?: string; symbol?: string; term?: string }): (item: ContextItem) => boolean {
+    const path = query.path?.replace(/\\/g, "/").replace(/^\.?\//, "").toLowerCase();
+    const symbol = query.symbol?.toLowerCase();
+    const term = query.term?.toLowerCase();
+    return (item: ContextItem) => {
+      const text = `${item.kind === "file" ? item.path : ""}\n${item.content}\n${
+        item.kind === "file" ? (item.symbol ?? "") : ""
+      }\n${item.kind === "tool-result" ? item.tool : ""}`.toLowerCase();
+      if (path) {
+        const itemPath = item.kind === "file" ? item.path.replace(/\\/g, "/").replace(/^\.?\//, "").toLowerCase() : "";
+        if (!itemPath || !(itemPath === path || itemPath.endsWith(`/${path}`))) return false;
+      }
+      if (symbol && !new RegExp(`(^|[^\\w$])${escapeLower(symbol)}([^\\w$]|$)`).test(`${text}`)) return false;
+      if (term && !text.includes(term)) return false;
+      return Boolean(path || symbol || term);
+    };
+  }
+
+  /**
+   * Remove an item. Removal is recorded in the next report as `manual`.
+   *
+   * @param id - Item id.
+   * @returns `true` when an item was removed.
+   */
+  remove(id: string): boolean {
+    const index = this.#items.findIndex((item) => item.id === id);
+    if (index === -1) return false;
+    const [item] = this.#items.splice(index, 1);
+    if (item) {
+      this.#pending.push({
+        id: item.id,
+        kind: item.kind,
+        label: itemLabel(item),
+        tokens: item.tokens,
+        score: 0,
+        parts: {},
+        reason: "manual",
+        origin: "manual",
+      });
+    }
+    return true;
+  }
+
+  /** Drop all items and reports. Keeps configuration and the strategy registry. */
+  clear(): void {
+    this.#items = [];
+    this.#pending = [];
+    this.#summaries = [];
+    this.#extensions = {};
+    this.#warnings = [];
+    this.#clock = 0;
+  }
+
+  /** Clear recorded evictions after the caller has reported them. */
+  clearEvictionLog(): void {
+    this.#pending = [];
+  }
+
+  /**
+   * Change the goal string used by the semantic strategy.
+   *
+   * @param goal - New goal. An empty string makes the semantic score neutral.
+   */
+  setGoal(goal: string): void {
+    if (typeof goal !== "string") throw new InvalidItemError("Goal must be a string.");
+    this.#goal = goal;
+  }
+
+  /**
+   * Replace the importance spec.
+   *
+   * @param importance - Paths, symbols and terms.
+   */
+  setImportance(importance: ImportanceSpec): void {
+    this.#importance = importance ?? {};
+  }
+
+  /**
+   * Change the budget. Trimming happens immediately unless a summarizer is
+   * configured, in which case it is deferred to the next compaction.
+   *
+   * @param budget - New token budget and/or item limit.
+   * @throws {@link InvalidBudgetError} for invalid values.
+   */
+  setBudget(budget: { maxTokens?: number; maxItems?: number }): void {
+    if (budget.maxTokens !== undefined && (!Number.isFinite(budget.maxTokens) || budget.maxTokens <= 0)) {
+      throw new InvalidBudgetError("maxTokens must be a positive finite number.");
+    }
+    if (budget.maxItems !== undefined && (!Number.isInteger(budget.maxItems) || budget.maxItems < 1)) {
+      throw new InvalidBudgetError("maxItems must be a positive integer.");
+    }
+    if (budget.maxTokens !== undefined) this.#maxTokens = budget.maxTokens;
+    if (budget.maxItems !== undefined) this.#maxItems = budget.maxItems;
+    if (!this.#summarizer) this.#pruneOnAdd();
+  }
+
+  /**
+   * Select a strategy at runtime by name or instance.
+   *
+   * @param strategy - Registered name or strategy instance.
+   */
+  setStrategy(strategy: string | ScoringStrategy): void {
+    this.#strategy = this.strategies.resolve(strategy);
+  }
+
+  /**
+   * Change the token estimator.
+   *
+   * @param estimator - Custom estimator, or a model family name.
+   */
+  setTokenizer(estimator: TokenEstimator | ModelFamily): void {
+    const next = typeof estimator === "string" ? createHeuristicEstimator({ model: estimator }) : estimator;
+    if (!next || typeof next.count !== "function") {
+      throw new StrategyConfigurationError("Tokenizer must implement count(text).");
+    }
+    this.#recount(next);
+  }
+
+  #recount(estimator: TokenEstimator): void {
+    this.#estimator = estimator;
+    this.#items = this.#items.map((item) => ({ ...item, tokens: estimateItemTokens(estimator, item) }) as ContextItem);
+    if (!this.#summarizer) this.#pruneOnAdd();
+  }
+
+  /** Active strategy instance. */
+  get strategy(): ScoringStrategy {
+    return this.#strategy;
+  }
+
+  /**
+   * Export the trimmed context without changing the buffer.
+   *
+   * @returns Items to send to the model, in insertion order.
+   */
+  export(): ContextItem[] {
+    const trim = this.#trim("export");
+    return this.#items.filter((item) => trim.keptIds.has(item.id));
+  }
+
+  /**
+   * Export with a full, explainable report of what was dropped and why.
+   *
+   * Export-time drops are not applied to the buffer. Use
+   * {@link ContextGuard.compact} for that. The report includes every eviction
+   * recorded since {@link ContextGuard.clearEvictionLog}.
+   */
+  exportWithReport(): ExportReport {
+    this.#warnings = [];
+    const trim = this.#trim("export");
+    const items = this.#items.filter((item) => trim.keptIds.has(item.id));
+    return this.#buildReport(items, [...this.#pending, ...trim.dropped]);
+  }
+
+  /**
+   * Async export: prepares embeddings, then exports.
+   *
+   * @returns Items to send to the model.
+   */
+  async exportAsync(): Promise<ContextItem[]> {
+    await this.#prepare();
+    return this.export();
+  }
+
+  /**
+   * Async export with report. When a summarizer is configured, the buffer is
+   * compacted first, so dropped items are replaced by one summary item.
+   */
+  async exportWithReportAsync(): Promise<ExportReport> {
+    await this.#prepare();
+    if (this.#summarizer) {
+      const preparedWarnings = [...this.#warnings];
+      const report = await this.compactAsync();
+      return { ...report, warnings: [...new Set([...preparedWarnings, ...report.warnings])] };
+    }
+    return this.exportWithReport();
+  }
+
+  /**
+   * Remove over-budget items from the buffer. Without a summarizer this is a
+   * plain eviction. Synchronous by design.
+   */
+  compact(): void {
+    if (this.#summarizer) {
+      this.#warnings.push("compact() is synchronous and does not summarize; items were dropped.");
+    }
+    const trim = this.#trim("compact");
+    this.#applyDrops(trim.droppedItems, trim.dropped);
+  }
+
+  /**
+   * Remove over-budget items from the buffer, summarizing them first when a
+   * summarizer is configured. The summary is pinned and replaces the dropped
+   * items.
+   *
+   * @returns A report for the compacted context.
+   */
+  async compactAsync(): Promise<ExportReport> {
+    this.#warnings = [];
+    await this.#prepare();
+    const trim = this.#trim("compact");
+    if (trim.droppedItems.length === 0) {
+      return this.#buildReport(this.#items, [...this.#pending]);
+    }
+    const summarizer = this.#summarizer;
+    if (!summarizer) {
+      this.#applyDrops(trim.droppedItems, trim.dropped);
+      return this.#buildReport(this.#items, [...this.#pending]);
+    }
+
+    const request: SummarizeRequest = {
+      items: trim.droppedItems,
+      tokens: trim.droppedItems.reduce((sum, item) => sum + item.tokens, 0),
+      budget: this.#maxTokens,
+      goal: this.#goal,
+    };
+    let content: string | undefined;
+    let pinned = true;
+    let extraMeta: Record<string, unknown> = {};
+    try {
+      const result = await summarizer(request);
+      if (typeof result === "string") {
+        content = result;
+      } else if (result && typeof result.content === "string") {
+        content = result.content;
+        if (result.pinned === false) pinned = false;
+        if (result.meta) extraMeta = { ...result.meta };
+      }
+    } catch (error) {
+      this.#warnings.push(
+        `Summarizer failed (${error instanceof Error ? error.message : String(error)}); items were dropped.`,
+      );
+    }
+
+    if (!content || content.trim().length === 0) {
+      this.#applyDrops(trim.droppedItems, trim.dropped);
+      return this.#buildReport(this.#items, [...this.#pending]);
+    }
+
+    const droppedIds = new Set(trim.droppedItems.map((item) => item.id));
+    this.#items = this.#items.filter((item) => !droppedIds.has(item.id));
+    this.#pending.push(...trim.dropped.map((record) => ({ ...record, reason: "replaced-by-summary" as const })));
+    const summaryItem = this.#insertSummary(content, pinned, {
+      ...extraMeta,
+      summary: true,
+      replacedItems: trim.droppedItems.length,
+      replacedTokens: request.tokens,
+    });
+    const record: SummaryRecord = {
+      id: summaryItem.id,
+      tokens: summaryItem.tokens,
+      replaced: trim.droppedItems.length,
+      replacedTokens: request.tokens,
+    };
+    this.#summaries.push(record);
+    return this.#buildReport(this.#items, [...this.#pending], record);
+  }
+
+  #insertSummary(content: string, pinned: boolean, meta: Record<string, unknown>): MessageItem {
+    const base = this.#base(undefined, pinned, meta);
+    const item: MessageItem = {
+      kind: "message",
+      id: base.id,
+      seq: base.seq,
+      tokens: 0,
+      pinned: base.pinned,
+      meta: base.meta,
+      role: "system",
+      content: `Conversation summary:\n${content}`,
+    };
+    const withTokens = { ...item, tokens: estimateItemTokens(this.#estimator, item) } as MessageItem;
+    this.#items.push(withTokens);
+    return withTokens;
+  }
+
+  #applyDrops(items: readonly ContextItem[], records: readonly EvictionRecord[]): void {
+    if (items.length === 0) return;
+    const ids = new Set(items.map((item) => item.id));
+    this.#items = this.#items.filter((item) => !ids.has(item.id));
+    this.#pending.push(...records);
+  }
+
+  #scoreContext(): ScoreContext {
+    return {
+      goal: this.#goal,
+      now: this.#clock,
+      totalTokens: this.tokens,
+      importance: this.#importance,
+      config: this.#strategyOptions,
+    };
+  }
+
+  #explain(item: ContextItem, ctx: ScoreContext): ScoreExplanation {
+    const strategy = this.#strategy;
+    try {
+      if (strategy.explain) {
+        const explanation = strategy.explain(item, ctx);
+        const total = Number.isFinite(explanation.total) ? clamp01(explanation.total) : 0;
+        return { ...explanation, total, parts: { ...explanation.parts } };
+      }
+      const total = strategy.score(item, ctx);
+      return { total: Number.isFinite(total) ? clamp01(total) : 0, parts: {} };
+    } catch (error) {
+      this.#warnOnce(
+        `Strategy "${strategy.name}" failed to score item ${item.id}: ${
+          error instanceof Error ? error.message : String(error)
+        }.`,
+      );
+      return { total: 0, parts: {}, notes: ["scoring failed; treated as least important"] };
+    }
+  }
+
+  #warnOnce(message: string): void {
+    if (this.#warnings.length < 50 && !this.#warnings.includes(message)) this.#warnings.push(message);
+  }
+
+  /**
+   * Compute the trimmed view. Pure: it never mutates items.
+   *
+   * Algorithm:
+   * 1. Pinned items are always kept.
+   * 2. Non-pinned items are ranked worst-first by score, then age, then id.
+   * 3. Items are removed from the worst end until both limits are satisfied.
+   * 4. If pinned items alone exceed the budget, they stay and the report shows
+   *    the overflow.
+   */
+  #trim(origin: EvictionRecord["origin"]): TrimResult {
+    const ctx = this.#scoreContext();
+    let usedTokens = 0;
+    let usedCount = 0;
+    for (const item of this.#items) {
+      usedTokens += item.tokens;
+      usedCount += 1;
+    }
+    const ranked: RankedItem[] = this.#items
+      .filter((item) => !item.pinned)
+      .map((item) => ({ item, explanation: this.#explain(item, ctx) }));
+    ranked.sort(compareWorstFirst);
+
+    const keptIds = new Set(this.#items.map((item) => item.id));
+    const droppedItems: ContextItem[] = [];
+    const dropped: EvictionRecord[] = [];
+    for (const entry of ranked) {
+      if (usedTokens <= this.#maxTokens && usedCount <= this.#maxItems) break;
+      const reason: EvictionRecord["reason"] = usedTokens > this.#maxTokens ? "token-budget" : "item-limit";
+      keptIds.delete(entry.item.id);
+      usedTokens -= entry.item.tokens;
+      usedCount -= 1;
+      droppedItems.push(entry.item);
+      dropped.push({
+        id: entry.item.id,
+        kind: entry.item.kind,
+        label: itemLabel(entry.item),
+        tokens: entry.item.tokens,
+        score: entry.explanation.total,
+        parts: entry.explanation.parts,
+        reason,
+        origin,
+      });
+    }
+    return { keptIds, droppedItems, dropped };
+  }
+
+  #pruneOnAdd(): void {
+    const trim = this.#trim("add");
+    this.#applyDrops(trim.droppedItems, trim.dropped);
+  }
+
+  async #prepare(): Promise<void> {
+    if (!this.#strategy.prepare) return;
+    try {
+      await this.#strategy.prepare(this.#items, this.#scoreContext());
+    } catch (error) {
+      this.#warnOnce(
+        `Strategy "${this.#strategy.name}" preparation failed (${
+          error instanceof Error ? error.message : String(error)
+        }); using fallback scores.`,
+      );
+    }
+  }
+
+  #buildReport(
+    items: ContextItem[],
+    dropped: EvictionRecord[],
+    summary?: SummaryRecord,
+  ): ExportReport {
+    const used = items.reduce((sum, item) => sum + item.tokens, 0);
+    const pinnedTokens = items.reduce((sum, item) => (item.pinned ? sum + item.tokens : sum), 0);
+    const droppedTokens = dropped.reduce((sum, record) => sum + record.tokens, 0);
+    return {
+      items,
+      dropped,
+      tokens: {
+        budget: this.#maxTokens,
+        used,
+        pinned: pinnedTokens,
+        dropped: droppedTokens,
+        overflow: Math.max(0, used - this.#maxTokens),
+        estimator: this.#estimator.name,
+      },
+      itemCount: {
+        limit: Number.isFinite(this.#maxItems) ? this.#maxItems : items.length,
+        included: items.length,
+        dropped: dropped.length,
+      },
+      strategy: this.#strategy.name,
+      model: this.#model,
+      goal: this.#goal,
+      ...(summary ? { summary } : {}),
+      warnings: [...this.#warnings],
+    };
+  }
+
+  /**
+   * Serialize the guard to a versioned JSON string.
+   *
+   * @param pretty - Indent the JSON with two spaces.
+   */
+  serialize(pretty = false): string {
+    return JSON.stringify(this.toJSON(), null, pretty ? 2 : 0);
+  }
+
+  /** The versioned state object, safe for `JSON.stringify`. */
+  toJSON(): SerializedGuardState {
+    return {
+      version: STATE_VERSION,
+      createdAt: this.#createdAt,
+      options: {
+        maxTokens: this.#maxTokens,
+        maxItems: Number.isFinite(this.#maxItems) ? this.#maxItems : null,
+        strategy: this.#strategy.name,
+        model: this.#model,
+        goal: this.#goal,
+        importance: this.#importance,
+        weights: this.#weights,
+        strategyOptions: this.#strategyOptions,
+      },
+      clock: this.#clock,
+      items: this.#items.map((item) => ({ ...item, meta: { ...item.meta } }) as ContextItem),
+      pending: this.#pending.map((record) => ({ ...record, parts: { ...record.parts } })),
+      summaries: [...this.#summaries],
+      ...(Object.keys(this.#extensions).length > 0 ? { extensions: { ...this.#extensions } } : {}),
+    };
+  }
+}
+
+function escapeLower(value: string): string {
+  return value.replace(/[.*+?^${}()|[\]\\]/g, "\\$&");
+}
+
+/**
+ * Restore a guard from a state object or JSON string.
+ *
+ * @param input - State object from `toJSON()` or a JSON string.
+ * @param overrides - Options that win over the persisted values.
+ */
+export function deserialize(input: unknown, overrides: Partial<ContextGuardOptions> = {}): ContextGuard {
+  return typeof input === "string" ? ContextGuard.fromJSON(input, overrides) : ContextGuard.fromState(input, overrides);
+}
+
+/** Item kind helpers used by reports and tests. */
+export const ITEM_KIND_ORDER: readonly ItemKind[] = Object.freeze(["message", "file", "tool-result", "plan-step"]);
