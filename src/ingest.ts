@@ -1,14 +1,17 @@
 /**
  * Transcript ingestion used by the CLI and available to library users.
  *
- * Accepted shapes are documented in the README and repeated here:
+ * Accepted shapes are documented in the README:
  *
  * - A JSON array of entries.
  * - A JSON object with one of `items`, `messages`, `events` or `trace`.
- * - JSONL: one entry per line.
+ * - JSONL: one entry per line. Blank lines and `//` comments are skipped.
  * - Each entry may be a normalized item (`{ kind: "file", path, content }`),
- *   a chat message (`{ role, content }` or Anthropic/OpenAI style), an agent
+ *   a chat message (`{ role, content }`, OpenAI or Anthropic style), an agent
  *   event (`{ type: "tool_result", tool, content }`), or a plan step.
+ *
+ * Provider content blocks are flattened to text:
+ * `tool_use`, `tool_result`, `thinking` and `image` all become readable text.
  */
 import type { AddItemInput, MessageRole, PlanStepStatus } from "./types.js";
 import { IngestError } from "./errors.js";
@@ -25,6 +28,16 @@ export interface IngestOptions {
   format?: IngestFormat;
   /** Role used for entries that have only text. Default `user`. */
   defaultRole?: MessageRole;
+}
+
+/** Full result of {@link parseTranscriptDetailed}. */
+export interface ParsedTranscript {
+  /** Usable entries, in input order. */
+  entries: IngestEntry[];
+  /** Non-fatal problems, for example entries with empty content. */
+  warnings: string[];
+  /** Detected or requested format. */
+  format: "json" | "jsonl";
 }
 
 /** Result of ingesting a transcript into a guard. */
@@ -44,6 +57,14 @@ function isRecord(value: unknown): value is Record<string, unknown> {
   return typeof value === "object" && value !== null && !Array.isArray(value);
 }
 
+/**
+ * Flatten a content value to text.
+ *
+ * Strings pass through. Arrays of provider content blocks are joined with
+ * newlines: `text` and `thinking` blocks contribute their text, `tool_use`
+ * and `tool_result` blocks become bracketed lines, and images become a
+ * placeholder. Unknown blocks are JSON-encoded.
+ */
 function flattenContent(value: unknown): string {
   if (typeof value === "string") return value;
   if (value === undefined || value === null) return "";
@@ -53,17 +74,62 @@ function flattenContent(value: unknown): string {
         if (typeof block === "string") return block;
         if (isRecord(block)) {
           if (typeof block.text === "string") return block.text;
+          if (block.type === "tool_result") {
+            const id = typeof block.tool_use_id === "string" ? ` ${block.tool_use_id}` : "";
+            return `[tool-result${id}]\n${flattenContent(block.content)}`;
+          }
+          if (block.type === "tool_use") {
+            const name = typeof block.name === "string" ? block.name : "tool";
+            let input = "";
+            try {
+              input = JSON.stringify(block.input ?? {});
+            } catch {
+              input = String(block.input);
+            }
+            return `[tool-use ${name}] ${input}`;
+          }
+          if (block.type === "thinking" && typeof block.thinking === "string") return block.thinking;
+          if (block.type === "image") return "[image omitted]";
           if (typeof block.content === "string") return block.content;
         }
-        return JSON.stringify(block);
+        try {
+          return JSON.stringify(block);
+        } catch {
+          return "";
+        }
       })
+      .filter((part) => part.length > 0)
       .join("\n");
   }
   if (isRecord(value)) {
     if (typeof value.text === "string") return value.text;
     if (typeof value.content === "string") return value.content;
   }
-  return JSON.stringify(value);
+  try {
+    return JSON.stringify(value);
+  } catch {
+    return "";
+  }
+}
+
+/** Render OpenAI assistant `tool_calls` as readable text. */
+function renderToolCalls(value: unknown): string {
+  if (!Array.isArray(value)) return "";
+  const lines: string[] = [];
+  for (const call of value) {
+    if (!isRecord(call)) continue;
+    const fn = isRecord(call.function) ? call.function : undefined;
+    const name = typeof fn?.name === "string" ? fn.name : typeof call.name === "string" ? call.name : "tool";
+    const args = fn?.arguments ?? call.input ?? call.arguments ?? {};
+    let rendered = "";
+    try {
+      rendered = typeof args === "string" ? args : JSON.stringify(args);
+    } catch {
+      rendered = String(args);
+    }
+    lines.push(`[tool-call ${name}] ${rendered}`);
+  }
+  return lines.join("\n");
 }
 
 function readString(value: unknown): string | undefined {
@@ -75,12 +141,13 @@ function readNumber(value: unknown): number | undefined {
 }
 
 function readRole(value: unknown, fallback: MessageRole): MessageRole {
+  if (value === "developer") return "system";
   return typeof value === "string" && ROLES.has(value) ? (value as MessageRole) : fallback;
 }
 
 /**
  * Normalize one raw entry. Returns `undefined` for entries that should be
- * skipped (for example `{ type: "meta" }` or empty content).
+ * skipped (for example `{ type: "meta" }` or unknown event kinds).
  *
  * @param raw - One parsed entry.
  * @param index - Position, used in error messages.
@@ -101,6 +168,8 @@ export function normalizeEntry(
   const pinned = entry.pinned === true ? true : undefined;
   const meta = isRecord(entry.meta) ? entry.meta : undefined;
   const content = flattenContent(entry.content ?? entry.text ?? entry.output ?? entry.result ?? entry.delta);
+  const calls = renderToolCalls(entry.tool_calls);
+  const withCalls = calls.length > 0 ? (content.length > 0 ? `${content}\n${calls}` : calls) : content;
 
   switch (kindRaw) {
     case "meta":
@@ -134,7 +203,7 @@ export function normalizeEntry(
       return {
         kind: "tool-result",
         tool,
-        content,
+        content: withCalls,
         ...(entry.isError === true || entry.error === true ? { isError: true } : {}),
         ...(pinned ? { pinned } : {}),
         ...(meta ? { meta } : {}),
@@ -161,14 +230,16 @@ export function normalizeEntry(
     case "user":
     case "assistant":
     case "developer": {
-      const role = kindRaw === "message" || kindRaw === "developer"
-        ? readRole(entry.role, defaultRole)
-        : readRole(kindRaw, defaultRole);
+      const role = kindRaw === "developer"
+        ? "system"
+        : kindRaw === "message"
+          ? readRole(entry.role, defaultRole)
+          : readRole(kindRaw, defaultRole);
       const name = readString(entry.name) ?? readString(entry.tool);
       return {
         kind: "message",
         role,
-        content,
+        content: withCalls,
         ...(name ? { name } : {}),
         ...(pinned ? { pinned } : {}),
         ...(meta ? { meta } : {}),
@@ -183,7 +254,7 @@ export function normalizeEntry(
       return {
         kind: "message",
         role,
-        content,
+        content: withCalls,
         ...(name ? { name } : {}),
         ...(pinned ? { pinned } : {}),
         ...(meta ? { meta } : {}),
@@ -212,26 +283,25 @@ export function detectFormat(text: string): "json" | "jsonl" {
 }
 
 /**
- * Parse a transcript into normalized entries.
+ * Parse a transcript and keep its warnings.
  *
  * @param text - Raw transcript text.
  * @param options - Format and default role.
  * @throws {@link IngestError} when the input cannot be parsed.
  */
-export function parseTranscript(text: string, options: IngestOptions = {}): IngestEntry[] {
+export function parseTranscriptDetailed(text: string, options: IngestOptions = {}): ParsedTranscript {
   const format = options.format && options.format !== "auto" ? options.format : detectFormat(text);
   const defaultRole = options.defaultRole ?? "user";
   const entries: IngestEntry[] = [];
   const warnings: string[] = [];
   const push = (raw: unknown, index: number) => {
     const selected = normalizeEntry(raw, index, defaultRole);
-    if (selected) {
-      if (selected.content.trim().length === 0 && selected.kind !== "plan-step") {
-        warnings.push(`Entry ${index + 1} has empty content and was skipped.`);
-        return;
-      }
-      entries.push(selected);
+    if (!selected) return;
+    if (selected.content.trim().length === 0 && selected.kind !== "plan-step") {
+      warnings.push(`Entry ${index + 1} has empty content and was skipped.`);
+      return;
     }
+    entries.push(selected);
   };
 
   if (format === "jsonl") {
@@ -239,7 +309,7 @@ export function parseTranscript(text: string, options: IngestOptions = {}): Inge
     let entryIndex = 0;
     for (let i = 0; i < lines.length; i += 1) {
       const line = lines[i]?.trim() ?? "";
-      if (line.length === 0 || line.startsWith("//")) continue;
+      if (line.length === 0 || line.startsWith("//") || line.startsWith("#")) continue;
       let parsed: unknown;
       try {
         parsed = JSON.parse(line);
@@ -252,7 +322,7 @@ export function parseTranscript(text: string, options: IngestOptions = {}): Inge
         push(parsed, entryIndex++);
       }
     }
-    return entries;
+    return { entries, warnings, format };
   }
 
   let parsed: unknown;
@@ -276,7 +346,20 @@ export function parseTranscript(text: string, options: IngestOptions = {}): Inge
       : [parsed];
   rawEntries.forEach((raw, index) => push(raw, index));
   if (entries.length === 0) warnings.push("No usable entries found.");
-  return entries;
+  return { entries, warnings, format };
+}
+
+/**
+ * Parse a transcript into normalized entries.
+ *
+ * Use {@link parseTranscriptDetailed} when you also need the skip warnings.
+ *
+ * @param text - Raw transcript text.
+ * @param options - Format and default role.
+ * @throws {@link IngestError} when the input cannot be parsed.
+ */
+export function parseTranscript(text: string, options: IngestOptions = {}): IngestEntry[] {
+  return parseTranscriptDetailed(text, options).entries;
 }
 
 /**
