@@ -1,0 +1,63 @@
+{
+  "name": "freebuff-context-guard",
+  "version": "0.1.0",
+  "description": "Budget-bounded context and memory buffer for AI coding agents: typed items, pluggable eviction scoring, summarization, token estimation and a CLI.",
+  "keywords": [
+    "llm",
+    "context",
+    "memory",
+    "ai-agent",
+    "coding-agent",
+    "token-budget",
+    "context-window",
+    "typescript"
+  ],
+  "author": "Alteric Turner",
+  "license": "MIT",
+  "type": "module",
+  "main": "./dist/index.cjs",
+  "module": "./dist/index.js",
+  "types": "./dist/index.d.ts",
+  "exports": {
+    ".": {
+      "types": "./dist/index.d.ts",
+      "import": "./dist/index.js",
+      "require": "./dist/index.cjs"
+    },
+    "./cli": {
+      "types": "./dist/cli.d.ts",
+      "import": "./dist/cli.js",
+      "require": "./dist/cli.cjs"
+    },
+    "./package.json": "./package.json"
+  },
+  "bin": {
+    "fcg": "./dist/cli.js"
+  },
+  "files": [
+    "dist",
+    "README.md",
+    "LICENSE",
+    "CONTRIBUTING.md"
+  ],
+  "sideEffects": false,
+  "engines": {
+    "node": ">=20"
+  },
+  "scripts": {
+    "build": "tsup && node scripts/postbuild.mjs",
+    "typecheck": "tsc --noEmit",
+    "test": "vitest run",
+    "pretest": "npm run build",
+    "verify": "npm run typecheck && npm run build && vitest run",
+    "calibrate": "node scripts/calibrate.mjs",
+    "prepublishOnly": "npm run verify"
+  },
+  "devDependencies": {
+    "@types/node": "^22.10.2",
+    "gpt-tokenizer": "^4.1.2",
+    "tsup": "^8.3.5",
+    "typescript": "^5.7.2",
+    "vitest": "^2.1.8"
+  }
+}
