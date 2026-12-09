@@ -32,7 +32,7 @@
     "./package.json": "./package.json"
   },
   "bin": {
-    "fcg": "./dist/cli.js"
+    "fcg": "dist/cli.js"
   },
   "files": [
     "dist",

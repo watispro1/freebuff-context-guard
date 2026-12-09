@@ -310,7 +310,8 @@ export async function run(argv: readonly string[]): Promise<number> {
 }
 
 const entry = process.argv[1] ?? "";
-const invokedDirectly = /(?:^|[/\\])(?:cli)(?:\.(?:js|cjs|mjs|ts))?$/.test(entry);
+// Covers `node dist/cli.js`, the `fcg` bin symlink and the Windows shims.
+const invokedDirectly = /(?:^|[/\\])(?:cli|fcg)(?:\.(?:js|cjs|mjs|ts|cmd|ps1))?$/.test(entry);
 if (invokedDirectly) {
   run(process.argv.slice(2))
     .then((code) => {
