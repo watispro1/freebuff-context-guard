@@ -4,21 +4,27 @@
  * Reads a conversation log or agent trace (JSON or JSONL), applies a strategy
  * and a token budget, and prints the trimmed context as JSON or as a plain
  * prompt-ready text block.
+ *
+ * Options can come from flags, from a `.fcgrc` / `.fcgrc.json` /
+ * `fcg.config.json` file, or both. Flags win over the file.
  */
-import { readFile, writeFile } from "node:fs/promises";
+import { constants } from "node:fs";
+import { access, readFile, writeFile } from "node:fs/promises";
+import { dirname, join, resolve } from "node:path";
 import type { ContextGuardOptions, ModelFamily } from "./types.js";
-import { CliUsageError, ContextGuardError } from "./errors.js";
+import { CliConfigError, CliUsageError, ContextGuardError } from "./errors.js";
 import { ContextGuard } from "./buffer.js";
 import { MODEL_FAMILIES } from "./tokens.js";
-import { detectFormat, parseTranscript, type IngestFormat } from "./ingest.js";
+import { detectFormat, parseTranscriptDetailed, type IngestFormat } from "./ingest.js";
 import { formatPromptText } from "./format.js";
+import { CONFIG_FILE_NAMES, parseConfig, type GuardConfig } from "./config.js";
 
 /** CLI version, matched to `package.json`. */
-export const CLI_VERSION = "0.1.0";
+export const CLI_VERSION = "0.2.0";
 
 /** Parsed command line options. */
 export interface CliOptions {
-  /** Input file, `undefined` means stdin. */
+  /** Input file, `undefined` means stdin and `-` means stdin. */
   input?: string;
   /** Input format. */
   format: IngestFormat;
@@ -34,6 +40,8 @@ export interface CliOptions {
   pinSymbols: string[];
   /** Terms to pin. */
   terms: string[];
+  /** Priority applied to pinned items. */
+  pinPriority?: number;
   /** Goal string for the semantic strategy. */
   goal?: string;
   /** Model family. */
@@ -44,6 +52,12 @@ export interface CliOptions {
   save?: string;
   /** Load guard state from this file. */
   load?: string;
+  /** Explicit config file. */
+  config?: string;
+  /** Skip config file discovery. */
+  noConfig: boolean;
+  /** Print a token accounting summary to stderr. */
+  explain: boolean;
   /** Indent JSON output. */
   pretty: boolean;
   /** Print help. */
@@ -57,13 +71,16 @@ const HELP = `fcg ${CLI_VERSION} - budget-bounded context for AI coding agents
 Usage
   fcg [options] [file]
   cat trace.jsonl | fcg --strategy composite --tokens 4000 --out text
+  fcg --config .fcgrc trace.json
 
 Input
   JSON array, or an object with "items", "messages", "events" or "trace".
-  JSONL: one entry per line.
+  JSONL: one entry per line. Blank lines and // comments are skipped.
   Entries may be { role, content }, { type: "tool_result", tool, content },
   { type: "file", path, content }, { type: "plan", content } or normalized
-  items with "kind". Meta/start/end lines are skipped.
+  items with "kind". Meta/start/end lines are skipped. OpenAI tool_calls and
+  Anthropic tool_use/tool_result content blocks are flattened to text.
+  Use - as the file name to read stdin explicitly.
 
 Options
   -i, --input <file>       Read the transcript from a file (default: stdin)
@@ -74,19 +91,31 @@ Options
       --pin <path>         Pin items that match a path (repeatable)
       --pin-symbol <name>  Pin items that match a symbol (repeatable)
       --term <word>        Pin items that match a term (repeatable)
+      --pin-priority <n>   Priority to set on pinned items
       --goal <text>        Goal string for semantic scoring
       --model <family>     gpt | claude | deepseek | llama | generic
   -o, --out <fmt>          json | text                (default: text)
+      --json               Same as --out json
+      --pretty             Indent JSON output
+      --explain            Print token accounting to stderr
       --save <file>        Save state JSON after export
       --load <file>        Load state JSON before ingesting
-      --pretty             Indent JSON output
+  -c, --config <file>      Use this config file
+      --no-config          Do not search for a config file
   -h, --help               Show this help
   -v, --version            Show the version
+
+Config file
+  Without flags, fcg searches the current directory and its parents for
+  ${CONFIG_FILE_NAMES.join(", ")}.
+  JSON with optional // and /* */ comments. Keys: tokens, maxItems, strategy,
+  model, goal, format, out, pretty, explain, pin, pinSymbols, terms,
+  pinPriority. Flags override config values.
 
 Exit codes
   0  success
   1  runtime error (bad state file, unreadable input)
-  2  usage error or invalid transcript
+  2  usage error, invalid config or invalid transcript
 `;
 
 function needValue(argv: readonly string[], index: number, flag: string): string {
@@ -105,28 +134,53 @@ function parsePositiveInt(value: string, flag: string): number {
   return parsed;
 }
 
+function parseInteger(value: string, flag: string): number {
+  const parsed = Number(value);
+  if (!Number.isInteger(parsed)) {
+    throw new CliUsageError(`Flag ${flag} needs an integer, got "${value}".`);
+  }
+  return parsed;
+}
+
 /**
  * Parse CLI arguments.
  *
  * @param argv - Arguments without `node` and the script path.
+ * @param base - Values from a config file. Flags override them. Pin arrays
+ * from the config are kept; `--pin` and friends append to them.
  * @throws {@link CliUsageError} for unknown flags or missing values.
  */
-export function parseArgs(argv: readonly string[]): CliOptions {
+export function parseArgs(argv: readonly string[], base: Partial<CliOptions> = {}): CliOptions {
   const options: CliOptions = {
     format: "auto",
+    out: "text",
     pins: [],
     pinSymbols: [],
     terms: [],
-    out: "text",
+    noConfig: false,
+    explain: false,
     pretty: false,
     help: false,
     version: false,
+    ...base,
   };
+  options.pins = [...(base.pins ?? [])];
+  options.pinSymbols = [...(base.pinSymbols ?? [])];
+  options.terms = [...(base.terms ?? [])];
 
+  let endOfFlags = false;
   for (let i = 0; i < argv.length; i += 1) {
     const arg = argv[i];
     if (arg === undefined) continue;
+    if (endOfFlags) {
+      if (options.input !== undefined) throw new CliUsageError("Only one input file is accepted.");
+      options.input = arg;
+      continue;
+    }
     switch (arg) {
+      case "--":
+        endOfFlags = true;
+        break;
       case "-h":
       case "--help":
         options.help = true;
@@ -138,9 +192,23 @@ export function parseArgs(argv: readonly string[]): CliOptions {
       case "--pretty":
         options.pretty = true;
         break;
+      case "--json":
+        options.out = "json";
+        break;
+      case "--explain":
+        options.explain = true;
+        break;
+      case "--no-config":
+        options.noConfig = true;
+        break;
       case "-i":
       case "--input":
         options.input = needValue(argv, i, arg);
+        i += 1;
+        break;
+      case "-c":
+      case "--config":
+        options.config = needValue(argv, i, arg);
         i += 1;
         break;
       case "-f":
@@ -178,6 +246,10 @@ export function parseArgs(argv: readonly string[]): CliOptions {
         options.terms.push(needValue(argv, i, arg));
         i += 1;
         break;
+      case "--pin-priority":
+        options.pinPriority = parseInteger(needValue(argv, i, arg), arg);
+        i += 1;
+        break;
       case "--goal":
         options.goal = needValue(argv, i, arg);
         i += 1;
@@ -210,6 +282,11 @@ export function parseArgs(argv: readonly string[]): CliOptions {
         i += 1;
         break;
       default:
+        if (arg === "-") {
+          if (options.input !== undefined) throw new CliUsageError("Only one input file is accepted.");
+          options.input = "-";
+          break;
+        }
         if (arg.startsWith("-")) throw new CliUsageError(`Unknown flag "${arg}". Use --help.`);
         if (options.input !== undefined) throw new CliUsageError("Only one input file is accepted.");
         options.input = arg;
@@ -219,10 +296,90 @@ export function parseArgs(argv: readonly string[]): CliOptions {
   return options;
 }
 
+/** Find `--config` / `--no-config` before the full parse. */
+function scanConfigFlags(argv: readonly string[]): { path?: string; disabled: boolean } {
+  let path: string | undefined;
+  let disabled = false;
+  for (let i = 0; i < argv.length; i += 1) {
+    const arg = argv[i];
+    if (arg === "--") break;
+    if (arg === "--no-config") disabled = true;
+    else if (arg === "-c" || arg === "--config") {
+      path = needValue(argv, i, arg);
+      i += 1;
+    }
+  }
+  return { path, disabled };
+}
+
+/** Search the current directory and its parents for a config file. */
+async function findConfigFile(startDir: string): Promise<string | undefined> {
+  let current = resolve(startDir);
+  for (let depth = 0; depth < 12; depth += 1) {
+    for (const name of CONFIG_FILE_NAMES) {
+      const candidate = join(current, name);
+      try {
+        await access(candidate, constants.F_OK);
+        return candidate;
+      } catch {
+        // Not here; keep walking up.
+      }
+    }
+    const parent = dirname(current);
+    if (parent === current) break;
+    current = parent;
+  }
+  return undefined;
+}
+
+/** Map a parsed config file to CLI defaults. */
+function configToOptions(config: GuardConfig): Partial<CliOptions> {
+  return {
+    ...(config.tokens !== undefined ? { tokens: config.tokens } : {}),
+    ...(config.maxItems !== undefined ? { maxItems: config.maxItems } : {}),
+    ...(config.strategy !== undefined ? { strategy: config.strategy } : {}),
+    ...(config.model !== undefined ? { model: config.model } : {}),
+    ...(config.goal !== undefined ? { goal: config.goal } : {}),
+    ...(config.format !== undefined ? { format: config.format } : {}),
+    ...(config.out !== undefined ? { out: config.out } : {}),
+    ...(config.pretty !== undefined ? { pretty: config.pretty } : {}),
+    ...(config.explain !== undefined ? { explain: config.explain } : {}),
+    ...(config.pinPriority !== undefined ? { pinPriority: config.pinPriority } : {}),
+    pins: config.pins,
+    pinSymbols: config.pinSymbols,
+    terms: config.terms,
+  };
+}
+
+function exitCodeFor(error: unknown): number {
+  if (error instanceof ContextGuardError) {
+    return error.code === "ERR_INGEST" || error.code === "ERR_CLI_USAGE" || error.code === "ERR_CLI_CONFIG" ? 2 : 1;
+  }
+  return 1;
+}
+
 async function readStdin(): Promise<string> {
   const chunks: string[] = [];
   for await (const chunk of process.stdin) chunks.push(String(chunk));
   return chunks.join("");
+}
+
+/** Print a short accounting summary to stderr. */
+function writeAccounting(report: Awaited<ReturnType<ContextGuard["exportWithReportAsync"]>>, configPath?: string): void {
+  const { tokens, itemCount, droppedByReason } = report;
+  const reasons = Object.entries(droppedByReason)
+    .filter(([, count]) => count > 0)
+    .map(([reason, count]) => `${reason} ${count}`)
+    .join(", ");
+  process.stderr.write(
+    `fcg: kept ${itemCount.included}/${itemCount.included + itemCount.dropped} items, ` +
+      `${tokens.used}/${tokens.budget} tokens (${tokens.pinned} pinned), ` +
+      `${itemCount.dropped} dropped${reasons ? ` (${reasons})` : ""}\n`,
+  );
+  if (tokens.overflow > 0) {
+    process.stderr.write(`fcg: warning: pinned items exceed the budget by ${tokens.overflow} tokens\n`);
+  }
+  if (configPath) process.stderr.write(`fcg: config ${configPath}\n`);
 }
 
 /**
@@ -233,11 +390,28 @@ async function readStdin(): Promise<string> {
  */
 export async function run(argv: readonly string[]): Promise<number> {
   let options: CliOptions;
+  let configPath: string | undefined;
   try {
-    options = parseArgs(argv);
+    const pre = scanConfigFlags(argv);
+    let base: Partial<CliOptions> = {};
+    if (!pre.disabled) {
+      const explicit = pre.path !== undefined ? resolve(pre.path) : undefined;
+      const discovered = explicit ?? (await findConfigFile(process.cwd()));
+      if (discovered) {
+        let text: string;
+        try {
+          text = await readFile(discovered, "utf8");
+        } catch {
+          throw new CliConfigError("Cannot read config file.", discovered);
+        }
+        base = configToOptions(parseConfig(text, discovered));
+        configPath = discovered;
+      }
+    }
+    options = parseArgs(argv, base);
   } catch (error) {
     process.stderr.write(`fcg: ${error instanceof Error ? error.message : String(error)}\n`);
-    return 2;
+    return exitCodeFor(error);
   }
   if (options.help) {
     process.stdout.write(HELP);
@@ -249,14 +423,22 @@ export async function run(argv: readonly string[]): Promise<number> {
   }
 
   try {
-    let text = "";
-    if (options.input) {
+    let text: string;
+    if (options.input !== undefined && options.input !== "-") {
       text = await readFile(options.input, "utf8");
     } else {
-      text = await readStdin();
+      if (!process.stdin.isTTY && options.input !== "-") {
+        text = await readStdin();
+      } else if (options.input === "-") {
+        text = await readStdin();
+      } else {
+        throw new CliUsageError("No input. Pass a file, pipe JSON to stdin, or use --help.");
+      }
     }
 
-    const overrides: Partial<ContextGuardOptions> = {};
+    // Ingest first, pin second, trim at export: pins must not be lost to
+    // add-time pruning when the budget is tight.
+    const overrides: Partial<ContextGuardOptions> = { deferTrim: true };
     if (options.strategy) overrides.strategy = options.strategy;
     if (options.tokens !== undefined) overrides.maxTokens = options.tokens;
     if (options.maxItems !== undefined) overrides.maxItems = options.maxItems;
@@ -270,6 +452,7 @@ export async function run(argv: readonly string[]): Promise<number> {
       ? ContextGuard.fromJSON(await readFile(options.load, "utf8"), overrides)
       : new ContextGuard({
           maxTokens: options.tokens ?? 4000,
+          deferTrim: true,
           ...(options.maxItems !== undefined ? { maxItems: options.maxItems } : {}),
           ...(options.strategy ? { strategy: options.strategy } : {}),
           ...(options.model ? { model: options.model } : {}),
@@ -279,15 +462,17 @@ export async function run(argv: readonly string[]): Promise<number> {
 
     if (text.trim().length > 0) {
       const format = options.format === "auto" ? detectFormat(text) : options.format;
-      const entries = parseTranscript(text, { format });
-      for (const entry of entries) guard.add(entry);
+      const parsed = parseTranscriptDetailed(text, { format });
+      for (const entry of parsed.entries) guard.add(entry);
+      for (const warning of parsed.warnings) process.stderr.write(`fcg: warning: ${warning}\n`);
     }
 
-    for (const path of options.pins) guard.pinMatching({ path });
-    for (const symbol of options.pinSymbols) guard.pinMatching({ symbol });
-    for (const term of options.terms) guard.pinMatching({ term });
+    const pinOptions = options.pinPriority !== undefined ? { priority: options.pinPriority } : {};
+    for (const path of options.pins) guard.pinMatching({ path }, pinOptions);
+    for (const symbol of options.pinSymbols) guard.pinMatching({ symbol }, pinOptions);
+    for (const term of options.terms) guard.pinMatching({ term }, pinOptions);
 
-    const report = await guard.exportWithReportAsync();
+    const report = await guard.exportWithReportAsync({ consumeEvictions: true });
 
     if (options.out === "json") {
       const payload = { format: "json", ...report };
@@ -296,16 +481,14 @@ export async function run(argv: readonly string[]): Promise<number> {
       process.stdout.write(`${formatPromptText(report.items)}\n`);
     }
     for (const warning of report.warnings) process.stderr.write(`fcg: warning: ${warning}\n`);
+    if (options.explain) writeAccounting(report, configPath);
 
     if (options.save) await writeFile(options.save, guard.serialize(true), "utf8");
     return 0;
   } catch (error) {
     const message = error instanceof Error ? error.message : String(error);
     process.stderr.write(`fcg: ${message}\n`);
-    if (error instanceof ContextGuardError) {
-      return error.code === "ERR_INGEST" || error.code === "ERR_CLI_USAGE" ? 2 : 1;
-    }
-    return 1;
+    return exitCodeFor(error);
   }
 }
 

@@ -1,7 +1,7 @@
 {
   "name": "freebuff-context-guard",
-  "version": "0.1.0",
-  "description": "Budget-bounded context and memory buffer for AI coding agents: typed items, pluggable eviction scoring, summarization, token estimation and a CLI.",
+  "version": "0.2.0",
+  "description": "Budget-bounded context and memory buffer for AI coding agents: typed items, priorities, pluggable eviction scoring, summarization, provider adapters, token estimation and a configurable CLI.",
   "keywords": [
     "llm",
     "context",
@@ -14,6 +14,14 @@
   ],
   "author": "Alteric Turner",
   "license": "MIT",
+  "repository": {
+    "type": "git",
+    "url": "git+https://github.com/watispro1/freebuff-context-guard.git"
+  },
+  "homepage": "https://github.com/watispro1/freebuff-context-guard#readme",
+  "bugs": {
+    "url": "https://github.com/watispro1/freebuff-context-guard/issues"
+  },
   "type": "module",
   "main": "./dist/index.cjs",
   "module": "./dist/index.js",
@@ -37,6 +45,7 @@
   "files": [
     "dist",
     "README.md",
+    "CHANGELOG.md",
     "LICENSE",
     "CONTRIBUTING.md"
   ],
