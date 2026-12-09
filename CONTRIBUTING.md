@@ -1,0 +1,36 @@
+# Contributing
+
+Issues and pull requests are welcome.
+
+## Setup
+
+```bash
+npm install
+npm run typecheck
+npm test
+```
+
+Node.js 20 or newer is required. The package has no runtime dependencies; keep it
+that way. Dev-only tools (TypeScript, tsup, vitest, gpt-tokenizer) are fine.
+
+## Rules
+
+- TypeScript strict mode. Add TSDoc to every exported symbol.
+- Keep modules small and single-purpose. Buffer, scoring, tokens, serialization
+  and CLI stay separate.
+- Do not throw on normal eviction paths. Report through `ExportReport`.
+- Add a test for every behavior change. Run `npm run verify` before you open a
+  pull request.
+- Keep the eviction order deterministic: score, then `seq`, then `id`.
+- Do not add a runtime dependency without a strong reason and a note in the
+  README.
+
+## Commit messages
+
+Use short imperative subjects, for example `add importance bonus test` or
+`fix cli save and load`. One logical change per pull request.
+
+## License
+
+By contributing, you agree that your contribution is licensed under the MIT
+license of this project. Copyright (c) 2026 Alteric Turner.
