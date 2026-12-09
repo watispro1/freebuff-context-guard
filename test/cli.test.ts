@@ -24,11 +24,15 @@ interface CliResult {
 }
 
 function fcg(args: string[], input = ""): CliResult {
+  return fcgIn(dir, args, input);
+}
+
+function fcgIn(cwd: string, args: string[], input = ""): CliResult {
   const result = spawnSync(process.execPath, [cli, ...args], {
     input,
     encoding: "utf8",
     timeout: 20_000,
-    cwd: dir,
+    cwd,
   });
   return { status: result.status, stdout: String(result.stdout ?? ""), stderr: String(result.stderr ?? "") };
 }
@@ -123,5 +127,107 @@ describe("fcg CLI", () => {
     const help = fcg(["--help"]);
     expect(help.status).toBe(0);
     expect(help.stdout).toContain("Usage");
+  });
+
+  it("prints the current version", () => {
+    expect(fcg(["--version"]).stdout.trim()).toBe("0.2.0");
+  });
+
+  it("supports --json as an alias and --explain accounting", () => {
+    const file = join(dir, "trace-json.jsonl");
+    writeFileSync(file, transcript);
+    const result = fcg(["--input", file, "--tokens", "100000", "--json", "--explain"]);
+    expect(result.status).toBe(0);
+    const output = JSON.parse(result.stdout) as { format: string; tokens: { budget: number } };
+    expect(output.format).toBe("json");
+    expect(output.tokens.budget).toBe(100000);
+    expect(result.stderr).toContain("kept");
+    expect(result.stderr).toContain("tokens");
+  });
+
+  it("reads stdin when the file name is -", () => {
+    const result = fcg(["--json", "--tokens", "100000", "-"], transcript);
+    expect(result.status).toBe(0);
+    const output = JSON.parse(result.stdout) as { items: unknown[] };
+    expect(output.items).toHaveLength(5);
+  });
+
+  it("reads .fcgrc and lets flags override it", () => {
+    const configDir = mkdtempSync(join(tmpdir(), "fcg-auto-"));
+    writeFileSync(
+      join(configDir, ".fcgrc"),
+      JSON.stringify({ tokens: 5, strategy: "importance", pin: ["src/auth.ts"], out: "json" }),
+    );
+    const file = join(configDir, "trace.jsonl");
+    writeFileSync(file, transcript);
+
+    const fromConfig = fcgIn(configDir, ["--input", file]);
+    expect(fromConfig.status).toBe(0);
+    const output = JSON.parse(fromConfig.stdout) as {
+      strategy: string;
+      tokens: { budget: number };
+      items: { pinned: boolean; path?: string }[];
+    };
+    expect(output.tokens.budget).toBe(5);
+    expect(output.strategy).toBe("importance");
+    expect(output.items.some((item) => item.pinned && item.path === "src/auth.ts")).toBe(true);
+
+    const overridden = fcgIn(configDir, ["--input", file, "--tokens", "100000"]);
+    expect(overridden.status).toBe(0);
+    expect((JSON.parse(overridden.stdout) as { tokens: { budget: number } }).tokens.budget).toBe(100000);
+  });
+
+  it("skips config discovery with --no-config", () => {
+    const configDir = mkdtempSync(join(tmpdir(), "fcg-none-"));
+    writeFileSync(join(configDir, ".fcgrc"), JSON.stringify({ tokens: 5 }));
+    const file = join(configDir, "trace.jsonl");
+    writeFileSync(file, transcript);
+    const result = fcgIn(configDir, ["--input", file, "--no-config", "--json"]);
+    expect(result.status).toBe(0);
+    expect((JSON.parse(result.stdout) as { tokens: { budget: number } }).tokens.budget).toBe(4000);
+  });
+
+  it("loads an explicit config file", () => {
+    const configDir = mkdtempSync(join(tmpdir(), "fcg-explicit-"));
+    const config = join(configDir, "custom.json");
+    writeFileSync(config, JSON.stringify({ tokens: 1234, out: "json" }));
+    const file = join(dir, "trace-explicit.jsonl");
+    writeFileSync(file, transcript);
+    const result = fcg(["--input", file, "--config", config]);
+    expect(result.status).toBe(0);
+    expect((JSON.parse(result.stdout) as { tokens: { budget: number } }).tokens.budget).toBe(1234);
+  });
+
+  it("exits 2 for an invalid or missing config file", () => {
+    const configDir = mkdtempSync(join(tmpdir(), "fcg-bad-"));
+    const config = join(configDir, "bad.json");
+    writeFileSync(config, '{"tokns": 1}');
+    const invalid = fcg(["--config", config, "--json"]);
+    expect(invalid.status).toBe(2);
+    expect(invalid.stderr).toContain("bad.json");
+    expect(invalid.stderr).toContain("Unknown key");
+
+    const missing = fcg(["--config", join(configDir, "nope.json"), "--json"]);
+    expect(missing.status).toBe(2);
+    expect(missing.stderr).toContain("Cannot read config file");
+  });
+
+  it("applies --pin-priority to pinned items", () => {
+    const file = join(dir, "trace-priority.jsonl");
+    writeFileSync(file, transcript);
+    const result = fcg([
+      "--input", file,
+      "--json",
+      "--tokens", "100000",
+      "--pin", "src/auth.ts",
+      "--pin-priority", "4",
+    ]);
+    expect(result.status).toBe(0);
+    const output = JSON.parse(result.stdout) as {
+      items: { kind: string; path?: string; priority?: number; pinned: boolean }[];
+    };
+    const pinned = output.items.find((item) => item.kind === "file" && item.path === "src/auth.ts");
+    expect(pinned?.pinned).toBe(true);
+    expect(pinned?.priority).toBe(4);
   });
 });

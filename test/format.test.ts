@@ -79,8 +79,7 @@ describe("format adapters", () => {
     expect(entries).toHaveLength(3);
     expect(entries[0]).toMatchObject({ kind: "message", role: "system", content: "sys" });
     expect(entries[1]?.content).toContain("[tool-call read_file]");
-    expect(entries[1]?.content).toContain('
-"path":"a.ts"');
+    expect(entries[1]?.content).toContain('"path":"a.ts"');
     expect(entries[2]).toMatchObject({ kind: "message", role: "tool", content: "file body" });
   });
 

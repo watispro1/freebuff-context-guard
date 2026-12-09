@@ -147,3 +147,116 @@ describe("bounded buffer", () => {
     expect(() => bigGuard().setBudget({ maxTokens: -1 })).toThrowError(/maxTokens/);
   });
 });
+
+describe("priority and planning", () => {
+  it("drops lower-priority items before higher-priority ones", () => {
+    const guard = bigGuard({ maxItems: 2, strategy: constantStrategy(0.5) });
+    guard.addMessage({ role: "user", content: "low", id: "low", priority: 0 });
+    guard.addMessage({ role: "user", content: "high-old", id: "high-old", priority: 5 });
+    guard.addMessage({ role: "user", content: "mid", id: "mid", priority: 2 });
+    guard.addMessage({ role: "user", content: "high-new", id: "high-new", priority: 5 });
+    expect(guard.export().map((item) => item.content)).toEqual(["high-old", "high-new"]);
+    expect(guard.exportWithReport().droppedByReason["item-limit"]).toBe(2);
+  });
+
+  it("pins with a priority and updates priorities", () => {
+    const guard = bigGuard();
+    const item = guard.addMessage({ role: "user", content: "hello" });
+    expect(guard.pin(item.id, { priority: 7 })).toBe(true);
+    expect(guard.get(item.id)?.priority).toBe(7);
+    expect(guard.setPriority(item.id, -2)).toBe(true);
+    expect(guard.get(item.id)?.priority).toBe(-2);
+    expect(guard.setPriority("missing", 1)).toBe(false);
+    expect(() => guard.setPriority(item.id, Number.NaN)).toThrowError(/priority/);
+
+    guard.addFileChunk({ path: "src/a.ts", content: "const a = 1;" });
+    expect(guard.pinMatching({ path: "src/a.ts" }, { priority: 4 })).toBe(1);
+    expect(guard.items.find((candidate) => candidate.kind === "file")?.priority).toBe(4);
+  });
+
+  it("rejects a non-numeric priority on add", () => {
+    const guard = bigGuard();
+    expect(() => guard.addMessage({ role: "user", content: "x", priority: Number.NaN })).toThrowError(/priority/);
+  });
+
+  it("appends streamed text and recounts tokens", () => {
+    const guard = bigGuard();
+    const item = guard.addMessage({ role: "assistant", content: "Hello" });
+    const before = item.tokens;
+    const updated = guard.appendText(item.id, " streaming world");
+    expect(updated?.content).toBe("Hello streaming world");
+    expect(updated?.tokens).toBeGreaterThan(before);
+    expect(guard.appendText("missing", "x")).toBeUndefined();
+    expect(() => guard.appendText(item.id, 5 as unknown as string)).toThrowError(/string/);
+
+    const step = guard.addPlanStep({ content: "Patch it" });
+    expect(() => guard.appendText(step.id, " more")).toThrowError(/Plan steps/);
+  });
+
+  it("explains the budget without changing the buffer", () => {
+    const guard = new ContextGuard({
+      maxTokens: 100_000,
+      maxItems: 2,
+      tokenizer: estimator,
+      summarizer: async () => "summary",
+    });
+    guard.addMessage({ role: "user", content: "one" });
+    guard.addMessage({ role: "user", content: "two" });
+    guard.addMessage({ role: "user", content: "three" });
+    const plan = guard.explainBudget();
+    expect(guard.size).toBe(3);
+    expect(plan.items).toHaveLength(3);
+    expect(plan.keep).toHaveLength(2);
+    expect(plan.drop).toHaveLength(1);
+    expect(plan.tokens.used).toBeLessThanOrEqual(100_000);
+    expect(plan.tokens.dropped).toBeGreaterThan(0);
+    expect(plan.itemCount).toEqual({ limit: 2, included: 2, dropped: 1 });
+    expect(plan.items.find((decision) => decision.decision === "drop")?.reason).toBe("item-limit");
+    expect(plan.items.find((decision) => decision.decision === "keep")?.reason).toBe("fits");
+  });
+
+  it("defers trimming when deferTrim is set", () => {
+    const guard = new ContextGuard({ maxTokens: 100, tokenizer: estimator, deferTrim: true });
+    for (const content of ["a", "b", "c"]) {
+      guard.addMessage({ role: "user", content: `${content} ${"z".repeat(200)}` });
+    }
+    expect(guard.size).toBe(3);
+    expect(guard.options.deferTrim).toBe(true);
+    expect(guard.export().length).toBeLessThan(3);
+    expect(guard.size).toBe(3);
+    guard.compact();
+    expect(guard.size).toBeLessThan(3);
+  });
+
+  it("consumes the eviction log only when asked", () => {
+    const guard = bigGuard({ maxItems: 1 });
+    guard.addMessage({ role: "user", content: "a" });
+    guard.addMessage({ role: "user", content: "b" });
+    const first = guard.exportWithReport({ consumeEvictions: true });
+    expect(first.dropped.length).toBeGreaterThan(0);
+    const second = guard.exportWithReport();
+    expect(second.dropped).toHaveLength(0);
+    expect(second.droppedByReason["item-limit"]).toBe(0);
+  });
+
+  it("reports drops by reason, including manual removal", () => {
+    const guard = bigGuard();
+    const item = guard.addMessage({ role: "user", content: "remove me" });
+    expect(guard.remove(item.id)).toBe(true);
+    const report = guard.exportWithReport({ consumeEvictions: true });
+    expect(report.droppedByReason).toEqual({
+      "token-budget": 0,
+      "item-limit": 0,
+      manual: 1,
+      "replaced-by-summary": 0,
+    });
+    expect(report.itemCount.dropped).toBe(1);
+  });
+
+  it("matches pinned terms on word boundaries", () => {
+    const guard = bigGuard();
+    guard.addMessage({ role: "user", content: "render the page" });
+    guard.addMessage({ role: "user", content: "prerendered assets" });
+    expect(guard.pinMatching({ term: "render" })).toBe(1);
+  });
+});
