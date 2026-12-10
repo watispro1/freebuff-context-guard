@@ -8,27 +8,68 @@ on:
 permissions:
   contents: read
 
-jobs:
-  verify:
-    runs-on: ubuntu-latest
-    steps:
-      - uses: actions/checkout@v4
-      - uses: actions/setup-node@v4
-        with:
-          node-version: 20
-      - run: npm install
-      - run: npm run verify
+concurrency:
+  group: ci-${{ github.ref }}
+  cancel-in-progress: true
 
-  compat:
+jobs:
+  test:
+    name: test (Node ${{ matrix.node-version }})
     runs-on: ubuntu-latest
     strategy:
       fail-fast: false
       matrix:
-        node-version: [22, 24]
+        # 22 and 24 are the active LTS lines; 20 is the oldest version in
+        # package.json "engines" and stays until that floor is raised.
+        node-version: [20, 22, 24]
     steps:
       - uses: actions/checkout@v4
       - uses: actions/setup-node@v4
         with:
           node-version: ${{ matrix.node-version }}
-      - run: npm install
-      - run: npm run verify
+      - run: npm install --no-audit --no-fund
+      - run: npm run lint
+      - run: npm run typecheck
+      - run: npm run build
+      - run: npx vitest run
+      - run: npm run check:dist
+      - name: Pack (dry run)
+        run: npm pack --dry-run
+
+  coverage:
+    name: coverage
+    runs-on: ubuntu-latest
+    steps:
+      - uses: actions/checkout@v4
+      - uses: actions/setup-node@v4
+        with:
+          node-version: 22
+      - run: npm install --no-audit --no-fund
+      - run: npm run build
+      - run: npx vitest run --coverage
+      - name: Coverage summary
+        if: always()
+        run: |
+          node -e '
+            const s = require("./coverage/coverage-summary.json").total;
+            const row = (k) => `| ${k} | ${s[k].pct}% | ${s[k].covered}/${s[k].total} |`;
+            console.log(["| metric | % | covered |", "| --- | --- | --- |", ...["lines","statements","functions","branches"].map(row)].join("\n"));
+          ' >> "$GITHUB_STEP_SUMMARY"
+      - uses: actions/upload-artifact@v4
+        if: always()
+        with:
+          name: coverage
+          path: coverage/
+          retention-days: 7
+
+  # Branch protection requires a check named "verify". It passes only when
+  # every matrix leg and the coverage run pass.
+  verify:
+    runs-on: ubuntu-latest
+    needs: [test, coverage]
+    if: always()
+    steps:
+      - name: All checks passed
+        run: |
+          test "${{ needs.test.result }}" = "success"
+          test "${{ needs.coverage.result }}" = "success"

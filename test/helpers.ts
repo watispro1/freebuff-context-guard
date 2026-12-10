@@ -1,5 +1,4 @@
 import type {
-  ContextItem,
   ImportanceSpec,
   MessageItem,
   ScoreContext,
