@@ -3,6 +3,7 @@
  */
 import type {
   AddFileChunkInput,
+  AddImageInput,
   AddItemInput,
   AddMessageInput,
   AddPlanStepInput,
@@ -18,6 +19,7 @@ import type {
   ExportReport,
   FileChunkItem,
   GuardStats,
+  ImageItem,
   ImportanceSpec,
   ItemKind,
   MessageItem,
@@ -318,6 +320,8 @@ export class ContextGuard {
         return this.addToolResult(input);
       case "plan-step":
         return this.addPlanStep(input);
+      case "image":
+        return this.addImage(input);
       default:
         throw new InvalidItemError(`Unknown item kind "${String((input as { kind?: unknown }).kind)}".`);
     }
@@ -406,6 +410,42 @@ export class ContextGuard {
       ...(input.isError !== undefined ? { isError: input.isError } : {}),
     };
     return this.#insertWithTokens(item) as ToolResultItem;
+  }
+
+  /**
+   * Add an image reference. The guard stores the link, not the pixels.
+   *
+   * @param input - Image URL, optional caption and detail hint.
+   */
+  addImage(input: AddImageInput): ImageItem {
+    if (!input || typeof input !== "object") throw new InvalidItemError("Image input must be an object.");
+    if (typeof input.url !== "string" || input.url.trim().length === 0) {
+      throw new InvalidItemError("Image url must be a non-empty string.");
+    }
+    if (input.content !== undefined && typeof input.content !== "string") {
+      throw new InvalidItemError("Image content must be a string.");
+    }
+    if (input.mediaType !== undefined && typeof input.mediaType !== "string") {
+      throw new InvalidItemError("Image mediaType must be a string.");
+    }
+    if (input.detail !== undefined && input.detail !== "low" && input.detail !== "high" && input.detail !== "auto") {
+      throw new InvalidItemError(`Image detail must be low, high or auto, got "${String(input.detail)}".`);
+    }
+    const base = this.#base(input.id, input.pinned, input.meta, input.priority);
+    const item: ImageItem = {
+      kind: "image",
+      id: base.id,
+      seq: base.seq,
+      tokens: 0,
+      pinned: base.pinned,
+      priority: base.priority,
+      meta: base.meta,
+      url: input.url,
+      ...(input.mediaType !== undefined ? { mediaType: input.mediaType } : {}),
+      content: input.content ?? "",
+      ...(input.detail !== undefined ? { detail: input.detail } : {}),
+    };
+    return this.#insertWithTokens(item) as ImageItem;
   }
 
   /**
@@ -547,8 +587,8 @@ export class ContextGuard {
     if (typeof delta !== "string") throw new InvalidItemError("Appended text must be a string.");
     const item = this.get(id);
     if (!item) return undefined;
-    if (item.kind === "plan-step") {
-      throw new InvalidItemError("Plan steps do not support appendText; add a new step instead.");
+    if (item.kind === "plan-step" || item.kind === "image") {
+      throw new InvalidItemError("Plan steps and images do not support appendText; add a new item instead.");
     }
     if (delta.length === 0) return item;
     const content = item.content + delta;
@@ -607,7 +647,8 @@ export class ContextGuard {
     const symbolMatcher = query.symbol ? createWordMatcher(query.symbol) : undefined;
     const termMatcher = query.term ? createWordMatcher(query.term) : undefined;
     return (item: ContextItem) => {
-      const text = `${item.kind === "file" ? item.path : ""}\n${item.content}\n${
+      const body = item.kind === "image" ? `${item.url}\n${item.content}` : item.content;
+      const text = `${item.kind === "file" ? item.path : ""}\n${body}\n${
         item.kind === "file" ? (item.symbol ?? "") : ""
       }\n${item.kind === "tool-result" ? item.tool : ""}`;
       if (path) {
@@ -1234,4 +1275,4 @@ export function deserialize(input: unknown, overrides: Partial<ContextGuardOptio
 }
 
 /** Item kind helpers used by reports and tests. */
-export const ITEM_KIND_ORDER: readonly ItemKind[] = Object.freeze(["message", "file", "tool-result", "plan-step"]);
+export const ITEM_KIND_ORDER: readonly ItemKind[] = Object.freeze(["message", "file", "tool-result", "plan-step", "image"]);

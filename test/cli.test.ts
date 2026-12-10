@@ -130,7 +130,7 @@ describe("fcg CLI", () => {
   });
 
   it("prints the current version", () => {
-    expect(fcg(["--version"]).stdout.trim()).toBe("0.3.0");
+    expect(fcg(["--version"]).stdout.trim()).toBe("0.4.0");
   });
 
   it("supports --json as an alias and --explain accounting", () => {
@@ -210,6 +210,67 @@ describe("fcg CLI", () => {
     const missing = fcg(["--config", join(configDir, "nope.json"), "--json"]);
     expect(missing.status).toBe(2);
     expect(missing.stderr).toContain("Cannot read config file");
+  });
+
+  it("cuts file content with --max-item-tokens", () => {
+    const file = join(dir, "trace-big.jsonl");
+    writeFileSync(file, JSON.stringify({ type: "file", path: "src/big.ts", content: `HEAD ${"x".repeat(4000)} TAIL` }));
+    const result = fcg(["--input", file, "--json", "--tokens", "100000", "--max-item-tokens", "20"]);
+    expect(result.status).toBe(0);
+    const output = JSON.parse(result.stdout) as {
+      items: { kind: string; content: string; meta: Record<string, unknown> }[];
+    };
+    const item = output.items.find((entry) => entry.kind === "file");
+    expect(item?.meta.truncated).toBe(true);
+    expect(item?.content).toContain("HEAD");
+    expect(item?.content).toContain("TAIL");
+    expect(item?.content.length).toBeLessThan(400);
+  });
+
+  it("accepts --offload and still reports the drops", () => {
+    const file = join(dir, "trace-offload.jsonl");
+    writeFileSync(file, transcript);
+    const result = fcg(["--input", file, "--json", "--tokens", "1", "--offload", "2"]);
+    expect(result.status).toBe(0);
+    const output = JSON.parse(result.stdout) as { dropped: unknown[]; tokens: { overflow: number } };
+    expect(output.dropped.length).toBeGreaterThan(0);
+    expect(output.tokens.overflow).toBeGreaterThanOrEqual(0);
+  });
+
+  it("keeps one excerpt per path with --replace-files", () => {
+    const file = join(dir, "trace-replace.jsonl");
+    writeFileSync(
+      file,
+      [
+        JSON.stringify({ type: "file", path: "src/a.ts", content: "old" }),
+        JSON.stringify({ type: "file", path: "src/a.ts", content: "new" }),
+        JSON.stringify({ type: "file", path: "src/b.ts", content: "other" }),
+      ].join("\n"),
+    );
+    const result = fcg(["--input", file, "--json", "--tokens", "100000", "--replace-files"]);
+    expect(result.status).toBe(0);
+    const output = JSON.parse(result.stdout) as { items: { kind: string; content: string }[] };
+    expect(output.items.filter((item) => item.kind === "file").map((item) => item.content)).toEqual(["new", "other"]);
+  });
+
+  it("reads a device stream with --format device", () => {
+    const file = join(dir, "device.jsonl");
+    writeFileSync(
+      file,
+      [
+        JSON.stringify({ text: "open the failing test", intent: "command" }),
+        JSON.stringify({ text: "signal lost", intent: "error", source: "n1" }),
+      ].join("\n"),
+    );
+    const result = fcg(["--input", file, "--json", "--tokens", "100000", "--format", "device"]);
+    expect(result.status).toBe(0);
+    const output = JSON.parse(result.stdout) as { items: { kind: string; meta: Record<string, unknown> }[] };
+    expect(output.items.map((item) => item.kind)).toEqual(["message", "tool-result"]);
+    expect(output.items[0]?.meta.intent).toBe("command");
+  });
+
+  it("rejects a negative --offload", () => {
+    expect(fcg(["--offload", "-1"]).status).toBe(2);
   });
 
   it("applies --pin-priority to pinned items", () => {

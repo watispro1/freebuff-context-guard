@@ -19,4 +19,5 @@ export * from "./buffer.js";
 export * from "./serialization.js";
 export * from "./ingest.js";
 export * from "./format.js";
+export * from "./device.js";
 export * from "./config.js";

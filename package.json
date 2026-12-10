@@ -1,6 +1,6 @@
 {
   "name": "freebuff-context-guard",
-  "version": "0.3.0",
+  "version": "0.4.0",
   "description": "Budget-bounded context and memory buffer for AI coding agents: typed items, priorities, pluggable eviction scoring, summarization, provider adapters, token estimation and a configurable CLI.",
   "keywords": [
     "llm",

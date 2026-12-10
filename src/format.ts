@@ -7,12 +7,16 @@
  * - {@link formatPromptText}: one plain text block.
  * - {@link toChatMessages}: role-only chat messages.
  * - {@link toOpenAIMessages}: OpenAI Chat Completions messages.
+ * - {@link toOpenAIVisionMessages}: OpenAI messages with image parts.
  * - {@link toAnthropicPayload}: Anthropic Messages API `{ system, messages }`.
- * - {@link fromOpenAIMessages}, {@link fromAnthropicMessages}: the reverse.
+ * - {@link toGeminiPayload}: Gemini `generateContent` request parts.
+ * - {@link toMistralMessages}: Mistral chat messages.
+ * - {@link fromOpenAIMessages}, {@link fromAnthropicMessages},
+ *   {@link fromGeminiContents}, {@link fromMistralMessages}: the reverse.
  *
  * The adapters are pure format converters. They never call a network.
  */
-import type { AddItemInput, ContextItem, MessageItem, MessageRole } from "./types.js";
+import type { AddItemInput, ContextItem, ImageItem, MessageItem, MessageRole } from "./types.js";
 import { IngestError } from "./errors.js";
 import { normalizeEntry } from "./ingest.js";
 
@@ -67,6 +71,8 @@ function header(item: ContextItem): string {
       return `[tool-result ${item.tool}${item.isError ? " (error)" : ""}]`;
     case "plan-step":
       return `[plan-step ${item.step}${item.status ? ` ${item.status}` : ""}]`;
+    case "image":
+      return `[image ${item.url}${item.detail ? ` ${item.detail}` : ""}]`;
   }
 }
 
@@ -75,7 +81,11 @@ function body(item: ContextItem): string {
   switch (item.kind) {
     case "file":
       return `${item.content}${item.symbol ? `\n// symbol: ${item.symbol}` : ""}`;
-    default:
+    case "image":
+      return item.content;
+    case "message":
+    case "tool-result":
+    case "plan-step":
       return item.content;
   }
 }
@@ -221,10 +231,224 @@ export function fromAnthropicMessages(input: unknown, system?: string | readonly
   const systemValue = isRecord(input) && input.system !== undefined ? input.system : system;
   if (systemValue !== undefined && systemValue !== null) {
     const entry = normalizeEntry({ role: "system", content: systemValue }, 0);
-    if (entry && entry.content.trim().length > 0) entries.push(entry);
+    if (entry && (entry.content ?? "").trim().length > 0) entries.push(entry);
   }
   messages.forEach((raw, index) => {
     const entry = normalizeEntry(raw, index + 1);
+    if (entry) entries.push(entry);
+  });
+  return entries;
+}
+
+/** One part in an OpenAI vision message. */
+export type OpenAIContentPart =
+  | { type: "text"; text: string }
+  | { type: "image_url"; image_url: { url: string; detail?: "low" | "high" | "auto" } };
+
+/** One OpenAI chat message whose content may hold text and image parts. */
+export interface OpenAIVisionMessage {
+  /** OpenAI role. */
+  role: "system" | "user" | "assistant";
+  /** Text, or a list of content parts. */
+  content: string | OpenAIContentPart[];
+  /** Optional author name. */
+  name?: string;
+}
+
+/** One part in a Gemini content block. */
+export interface GeminiPart {
+  /** Text part. */
+  text?: string;
+  /** Remote file part, used for images. */
+  fileData?: { mimeType: string; fileUri: string };
+}
+
+/** One Gemini content block. */
+export interface GeminiContent {
+  /** Gemini role: `user` or `model`. */
+  role: "user" | "model";
+  /** Parts of this turn. */
+  parts: GeminiPart[];
+}
+
+/** Gemini `generateContent` request parts produced by {@link toGeminiPayload}. */
+export interface GeminiPayload {
+  /** System instruction, joined from every system message. */
+  systemInstruction?: { parts: GeminiPart[] };
+  /** Turns in order. */
+  contents: GeminiContent[];
+}
+
+/** One Mistral chat message. */
+export interface MistralChatMessage {
+  /** Mistral role. Tool output is wrapped as user, as in the OpenAI adapter. */
+  role: "system" | "user" | "assistant";
+  /** Text content. */
+  content: string;
+  /** Optional author or tool name. */
+  name?: string;
+}
+
+/** Parts for one image item: the file, then the caption when present. */
+function geminiImageParts(item: ImageItem): GeminiPart[] {
+  const parts: GeminiPart[] = [
+    { fileData: { mimeType: item.mediaType ?? "image/png", fileUri: item.url } },
+  ];
+  if (item.content) parts.push({ text: item.content });
+  return parts;
+}
+
+/**
+ * Convert items to OpenAI messages that carry real image parts.
+ *
+ * Use this instead of {@link toOpenAIMessages} when the model accepts vision
+ * input. Text behaves the same; an image item becomes a `user` message with an
+ * `image_url` part and, when present, a caption part.
+ *
+ * @param items - Items in export order.
+ */
+export function toOpenAIVisionMessages(items: readonly ContextItem[]): OpenAIVisionMessage[] {
+  return items.map((item) => {
+    if (item.kind === "image") {
+      const parts: OpenAIContentPart[] = [
+        {
+          type: "image_url",
+          image_url: { url: item.url, ...(item.detail ? { detail: item.detail } : {}) },
+        },
+      ];
+      if (item.content) parts.push({ type: "text", text: item.content });
+      return { role: "user", content: parts };
+    }
+    if (item.kind === "message" && item.role !== "tool") {
+      return { role: item.role, content: item.content, ...(item.name ? { name: item.name } : {}) };
+    }
+    return { role: "user", content: render(item) };
+  });
+}
+
+/**
+ * Convert items to a Gemini `generateContent` payload.
+ *
+ * System messages become `systemInstruction`. Assistant messages become the
+ * `model` role. Images become `fileData` parts, with the caption as a text
+ * part. Consecutive turns with the same role are merged into one content.
+ *
+ * @param items - Items in export order.
+ */
+export function toGeminiPayload(items: readonly ContextItem[]): GeminiPayload {
+  const systemParts: string[] = [];
+  const contents: GeminiContent[] = [];
+  const push = (role: GeminiContent["role"], parts: GeminiPart[]): void => {
+    const last = contents[contents.length - 1];
+    if (last && last.role === role) last.parts.push(...parts);
+    else contents.push({ role, parts });
+  };
+  for (const item of items) {
+    if (item.kind === "message" && item.role === "system") {
+      systemParts.push(item.content);
+    } else if (item.kind === "message" && (item.role === "user" || item.role === "assistant")) {
+      push(item.role === "assistant" ? "model" : "user", [{ text: item.content }]);
+    } else if (item.kind === "image") {
+      push("user", geminiImageParts(item));
+    } else {
+      push("user", [{ text: render(item) }]);
+    }
+  }
+  return {
+    ...(systemParts.length > 0 ? { systemInstruction: { parts: [{ text: systemParts.join("\n\n") }] } } : {}),
+    contents,
+  };
+}
+
+/**
+ * Convert items to Mistral chat messages.
+ *
+ * Mistral accepts the same role shape as OpenAI, so this adapter mirrors
+ * {@link toOpenAIMessages}: tool messages and non-message items become `user`
+ * messages with a labeled header. Images render as `[image <url>]` text; use
+ * {@link toOpenAIVisionMessages} for a provider that takes image parts.
+ *
+ * @param items - Items in export order.
+ */
+export function toMistralMessages(items: readonly ContextItem[]): MistralChatMessage[] {
+  return items.map((item) => {
+    if (item.kind === "message" && item.role !== "tool") {
+      return { role: item.role, content: item.content, ...(item.name ? { name: item.name } : {}) };
+    }
+    return { role: "user", content: render(item) };
+  });
+}
+
+/** Flatten Gemini parts (or a system instruction) to text. */
+function flattenGeminiParts(value: unknown): string {
+  const parts = isRecord(value) && Array.isArray(value.parts) ? value.parts : value;
+  if (typeof parts === "string") return parts;
+  if (!Array.isArray(parts)) return "";
+  return parts
+    .map((part) => {
+      if (typeof part === "string") return part;
+      if (!isRecord(part)) return "";
+      if (typeof part.text === "string") return part.text;
+      if (isRecord(part.fileData) && typeof part.fileData.fileUri === "string") {
+        return `[image ${part.fileData.fileUri}]`;
+      }
+      if (isRecord(part.inlineData) && typeof part.inlineData.mimeType === "string") {
+        return `[image ${part.inlineData.mimeType}]`;
+      }
+      return "";
+    })
+    .filter((part) => part.length > 0)
+    .join("\n");
+}
+
+/**
+ * Read Gemini `contents` into add inputs.
+ *
+ * Accepts `{ systemInstruction, contents }` or a bare contents array. Text and
+ * `fileData` parts are flattened to text.
+ *
+ * @param input - Gemini request object or contents array.
+ * @param system - System text to use when `input` has no `systemInstruction`.
+ * @throws {@link IngestError} when the input is not a content list.
+ */
+export function fromGeminiContents(input: unknown, system?: string): AddItemInput[] {
+  const contents = Array.isArray(input)
+    ? input
+    : isRecord(input) && Array.isArray(input.contents)
+      ? input.contents
+      : undefined;
+  if (!contents) {
+    throw new IngestError("Gemini input must be an array of contents or an object with a \"contents\" array.");
+  }
+  const entries: AddItemInput[] = [];
+  const systemValue = isRecord(input) && input.systemInstruction !== undefined ? input.systemInstruction : system;
+  if (systemValue !== undefined && systemValue !== null) {
+    const entry = normalizeEntry({ role: "system", content: flattenGeminiParts(systemValue) }, 0);
+    if (entry && (entry.content ?? "").trim().length > 0) entries.push(entry);
+  }
+  contents.forEach((raw, index) => {
+    if (!isRecord(raw)) return;
+    const role = raw.role === "model" ? "assistant" : "user";
+    const entry = normalizeEntry({ role, content: flattenGeminiParts(raw.parts ?? raw.content) }, index + 1);
+    if (entry) entries.push(entry);
+  });
+  return entries;
+}
+
+/**
+ * Read Mistral chat messages into add inputs.
+ *
+ * Accepts an array of messages or an object with `messages`. Roles and text
+ * content follow the OpenAI shape.
+ *
+ * @param input - Mistral messages or request object.
+ * @throws {@link IngestError} when the input is not a message list.
+ */
+export function fromMistralMessages(input: unknown): AddItemInput[] {
+  const messages = messageArray(input, "Mistral");
+  const entries: AddItemInput[] = [];
+  messages.forEach((raw, index) => {
+    const entry = normalizeEntry(raw, index);
     if (entry) entries.push(entry);
   });
   return entries;
