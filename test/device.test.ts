@@ -61,6 +61,22 @@ describe("device streams", () => {
     expect(parsed.warnings.join(" ")).toContain("not an object");
   });
 
+  it("sorts by time and drops repeated events when asked", () => {
+    const sorted = deviceEventsToInputs(
+      [
+        { text: "second", at: 2 },
+        { text: "first", at: 1 },
+        { text: "first", at: 1 },
+      ],
+      { sortByTime: true, dropRepeats: true },
+    );
+    expect(sorted.entries.map((entry) => entry.content)).toEqual(["first", "second"]);
+    expect(sorted.warnings).toHaveLength(1);
+    const parsed = parseDeviceStream('[{"text":"a","at":2},{"text":"a","at":2}]', { dropRepeats: true });
+    expect(parsed.entries).toHaveLength(1);
+    expect(parseDeviceStream('[{"text":"a"},{"text":"a"}]').entries).toHaveLength(2);
+  });
+
   it("adds device entries to a guard", () => {
     const guard = new ContextGuard({ maxTokens: 1000, tokenizer: new CharEstimator() });
     for (const entry of deviceEventsToInputs([{ text: "hello" }]).entries) guard.add(entry);
