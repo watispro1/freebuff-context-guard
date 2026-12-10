@@ -10,7 +10,7 @@
 export type MessageRole = "system" | "user" | "assistant" | "tool";
 
 /** Discriminator for every item kind the buffer can hold. */
-export type ItemKind = "message" | "file" | "tool-result" | "plan-step";
+export type ItemKind = "message" | "file" | "tool-result" | "plan-step" | "image";
 
 /** Fields shared by all context items. */
 export interface ItemBase {
@@ -70,6 +70,27 @@ export interface ToolResultItem extends ItemBase {
   isError?: boolean;
 }
 
+/** How much image detail the provider should keep. */
+export type ImageDetail = "low" | "high" | "auto";
+
+/**
+ * An image reference item: a screenshot, a diagram or a photo.
+ *
+ * The guard stores the link and a caption, not the pixels. The token cost is a
+ * fixed estimate per detail level, so a binary never enters the buffer.
+ */
+export interface ImageItem extends ItemBase {
+  readonly kind: "image";
+  /** Image URL or repository-relative path. */
+  url: string;
+  /** MIME type, for example `image/png`. */
+  mediaType?: string;
+  /** Caption or alt text. Empty when there is none. */
+  content: string;
+  /** Detail hint used for the token estimate. Default `auto`. */
+  detail?: ImageDetail;
+}
+
 /** Plan status for a single plan step. */
 export type PlanStepStatus = "pending" | "active" | "done";
 
@@ -85,7 +106,7 @@ export interface PlanStepItem extends ItemBase {
 }
 
 /** Any item the buffer can hold. */
-export type ContextItem = MessageItem | FileChunkItem | ToolResultItem | PlanStepItem;
+export type ContextItem = MessageItem | FileChunkItem | ToolResultItem | PlanStepItem | ImageItem;
 
 /** Accepted input for {@link ContextGuard.addMessage}. */
 export interface AddMessageInput {
@@ -145,6 +166,26 @@ export interface AddToolResultInput {
   meta?: Record<string, unknown>;
 }
 
+/** Accepted input for {@link ContextGuard.addImage}. */
+export interface AddImageInput {
+  /** Image URL or repository-relative path. */
+  url: string;
+  /** MIME type, for example `image/png`. */
+  mediaType?: string;
+  /** Caption or alt text. Default empty. */
+  content?: string;
+  /** Detail hint used for the token estimate. Default `auto`. */
+  detail?: ImageDetail;
+  /** Pin the item at creation. */
+  pinned?: boolean;
+  /** Eviction priority. Higher is dropped later. Default `0`. */
+  priority?: number;
+  /** Custom id. Generated when omitted. */
+  id?: string;
+  /** Caller metadata. */
+  meta?: Record<string, unknown>;
+}
+
 /** Accepted input for {@link ContextGuard.addPlanStep}. */
 export interface AddPlanStepInput {
   /** Step text. */
@@ -174,10 +215,19 @@ export type AddItemInput =
   | ({ kind: "message" } & AddMessageInput)
   | ({ kind: "file" } & AddFileChunkInput)
   | ({ kind: "tool-result" } & AddToolResultInput)
-  | ({ kind: "plan-step" } & AddPlanStepInput);
+  | ({ kind: "plan-step" } & AddPlanStepInput)
+  | ({ kind: "image" } & AddImageInput);
 
 /** Model families with built-in heuristic token profiles. */
-export type ModelFamily = "gpt" | "claude" | "deepseek" | "llama" | "generic";
+export type ModelFamily =
+  | "gpt"
+  | "claude"
+  | "deepseek"
+  | "llama"
+  | "gemini"
+  | "mistral"
+  | "qwen"
+  | "generic";
 
 /**
  * Token counter interface. Implement it to inject a real tokenizer.
