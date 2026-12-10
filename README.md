@@ -278,6 +278,31 @@ guard.pin(item.id, { priority: 10 });
 guard.pinMatching({ path: "src/auth.ts" }, { priority: 4 });
 ```
 
+### Large items, repeated reads and recall
+
+Three options cut the tokens that agents waste most:
+
+- `maxItemTokens` cuts one file excerpt or tool result to a content token limit.
+  The head and the tail stay, the middle becomes `… [truncated] …`, and the item
+  gets `meta.truncated` and `meta.originalTokens`.
+- `replaceFileChunk()` removes older excerpts of the same path before it adds
+  the new one, so a re-read does not keep many copies of the file.
+- `offload` keeps the last N dropped items. `recall(id)` puts one back with a
+  new sequence number, and `clearOffload()` forgets them.
+
+```ts
+const guard = new ContextGuard({ maxTokens: 6000, maxItemTokens: 800, offload: 50 });
+
+guard.addToolResult({ tool: "shell", content: hugeOutput });   // cut to 800 content tokens
+guard.replaceFileChunk({ path: "src/auth.ts", content: currentText });
+
+const dropped = guard.droppedItems();
+if (dropped[0]) guard.recall(dropped[0].id);
+```
+
+The truncation is applied when the item is added. The full text is not kept.
+Offloaded items are not saved in state.
+
 ### Deferred trimming and streaming
 
 By default, `add()` trims immediately. Set `deferTrim: true` to ingest first and
@@ -583,11 +608,11 @@ trusted from the saved file.
 
 | Module | Main exports |
 | --- | --- |
-| `ContextGuard` | `add`, `addMessage`, `addFileChunk`, `addToolResult`, `addPlanStep`, `appendText`, `export`, `exportWithReport`, `exportAsync`, `exportWithReportAsync`, `compact`, `compactAsync`, `explainBudget`, `pin`, `unpin`, `pinMatching`, `setPriority`, `setStrategy`, `setGoal`, `setImportance`, `setBudget`, `setTokenizer`, `stats`, `serialize`, `toJSON`, `ContextGuard.fromJSON`, `ContextGuard.fromState` |
+| `ContextGuard` | `add`, `addMessage`, `addFileChunk`, `replaceFileChunk`, `addToolResult`, `addPlanStep`, `appendText`, `export`, `exportWithReport`, `exportAsync`, `exportWithReportAsync`, `compact`, `compactAsync`, `explainBudget`, `pin`, `unpin`, `pinMatching`, `setPriority`, `setStrategy`, `setGoal`, `setImportance`, `setBudget`, `setTokenizer`, `stats`, `droppedItems`, `recall`, `clearOffload`, `serialize`, `toJSON`, `ContextGuard.fromJSON`, `ContextGuard.fromState` |
 | `format` | `formatPromptText`, `toChatMessages`, `toOpenAIMessages`, `toAnthropicPayload`, `fromOpenAIMessages`, `fromAnthropicMessages` |
 | `ingest` | `parseTranscript`, `parseTranscriptDetailed`, `normalizeEntry`, `detectFormat`, `ingestEntries` |
 | `config` | `parseConfig`, `stripJsonComments`, `CONFIG_FILE_NAMES` |
-| `tokens` | `createHeuristicEstimator`, `heuristicCount`, `estimateItemTokens`, `calibrate`, `MODEL_PROFILES`, `MODEL_FAMILIES` |
+| `tokens` | `createHeuristicEstimator`, `heuristicCount`, `estimateItemTokens`, `truncateContent`, `TRUNCATION_MARKER`, `calibrate`, `MODEL_PROFILES`, `MODEL_FAMILIES` |
 | `scoring` | `createRecencyRoleStrategy`, `createImportanceStrategy`, `createSemanticStrategy`, `createCompositeStrategy`, `StrategyRegistry` |
 | `serialization` | `deserialize`, `STATE_VERSION`, `migrateState`, `parseState` |
 | `errors` | `ContextGuardError` and typed subclasses |
@@ -609,7 +634,17 @@ them.
 
 ## Compatibility
 
-0.2.0 is additive over 0.1.0:
+0.3.0 is additive over 0.2.0:
+
+- `maxItemTokens` and `offload` are optional and off by default.
+- `replaceFileChunk()`, `droppedItems()`, `recall()` and `clearOffload()` are
+  new methods. No existing method changed its signature.
+- A summarized `compactAsync()` trims after it inserts the summary. This fixes
+  an over-budget report; it is not an API change.
+- `maxItemTokens` is saved in state. Offloaded items are not.
+- No runtime dependency was added.
+
+0.2.0 was additive over 0.1.0:
 
 - `priority` is optional and defaults to `0`; eviction order without priorities
   is unchanged.
@@ -632,6 +667,8 @@ npm run typecheck   # tsc --noEmit
 npm test            # build, then vitest
 npm run verify      # typecheck, build, tests
 npm run calibrate   # compare heuristics with gpt-tokenizer
+npm run bench       # synthetic strategy comparison
+npm run example     # run the agent loop example
 ```
 
 `npm install` is the supported install for a clone or a contribution. No
@@ -640,7 +677,7 @@ and `npm run verify` on every push to `main` and on every pull request
 (`.github/workflows/ci.yml`, Node 20). A pull request branch must be up to date
 with `main` before it can merge, so CI always tests the latest `main`.
 
-86 tests. Node.js 20 or newer. Keep the package free of runtime dependencies.
+93 tests. Node.js 20 or newer. Keep the package free of runtime dependencies.
 
 See [CONTRIBUTING.md](CONTRIBUTING.md) for the rules.
 

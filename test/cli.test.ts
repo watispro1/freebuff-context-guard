@@ -130,7 +130,7 @@ describe("fcg CLI", () => {
   });
 
   it("prints the current version", () => {
-    expect(fcg(["--version"]).stdout.trim()).toBe("0.2.0");
+    expect(fcg(["--version"]).stdout.trim()).toBe("0.3.0");
   });
 
   it("supports --json as an alias and --explain accounting", () => {
