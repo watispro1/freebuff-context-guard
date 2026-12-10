@@ -72,7 +72,7 @@ export function looksLikeCode(text: string): boolean {
   }
   if (/(=>|::|;\n|\{\n)/.test(sample)) signals += 1;
   const nonSpace = sample.replace(/\s/g, "").length;
-  const symbols = (sample.match(/[{}()\[\];:=<>+\-*/&|!.,"'`#]/g) ?? []).length;
+  const symbols = (sample.match(/[{}()[\];:=<>+\-*/&|!.,"'`#]/g) ?? []).length;
   if (nonSpace > 0 && symbols / nonSpace > 0.12) signals += 1;
   return signals >= 3;
 }
@@ -171,8 +171,71 @@ export function estimateItemTokens(estimator: TokenEstimator, item: ContextItem)
       break;
   }
   const content = estimator.count(item.content);
-  const prefix = estimator.count(`${"x".repeat(Math.min(structural, 200))}`);
+  const prefix = estimator.count(`${'x'.repeat(Math.min(structural, 200))}`);
   return Math.max(1, content + overhead + prefix);
+}
+
+/** Marker inserted where content was cut. */
+export const TRUNCATION_MARKER = "\n… [truncated] …\n";
+
+/** Result of {@link truncateContent}. */
+export interface TruncateResult {
+  /** Content after truncation, unchanged when it fits. */
+  readonly content: string;
+  /** Tokens before truncation. */
+  readonly originalTokens: number;
+  /** True when content was cut. */
+  readonly truncated: boolean;
+}
+
+/**
+ * Cut content down to a token limit, keeping the head and the tail.
+ *
+ * The middle is replaced with {@link TRUNCATION_MARKER}. The function uses a
+ * binary search over the kept character count, so it stays cheap for large
+ * tool outputs. When the limit is smaller than the marker, only the head is
+ * kept and no marker is added.
+ *
+ * The search is binary because the token estimate is monotonic: more kept
+ * characters never mean fewer tokens.
+ *
+ * @param content - Text to cut.
+ * @param estimator - Token counter.
+ * @param maxTokens - Maximum content tokens. `Infinity` disables the cut.
+ */
+export function truncateContent(
+  content: string,
+  estimator: TokenEstimator,
+  maxTokens: number,
+): TruncateResult {
+  const originalTokens = estimator.count(content);
+  if (!Number.isFinite(maxTokens) || maxTokens <= 0 || originalTokens <= maxTokens) {
+    return { content, originalTokens, truncated: false };
+  }
+
+  // Without room for the marker, the head alone is kept.
+  const useMarker = estimator.count(TRUNCATION_MARKER) < maxTokens;
+  const candidateFor = (keep: number): string => {
+    if (!useMarker) return content.slice(0, keep);
+    const head = Math.ceil(keep / 2);
+    const tail = keep - head;
+    return `${content.slice(0, head)}${TRUNCATION_MARKER}${content.slice(content.length - tail)}`;
+  };
+
+  let best = "";
+  let low = 0;
+  let high = content.length;
+  while (low <= high) {
+    const keep = Math.floor((low + high) / 2);
+    const candidate = candidateFor(keep);
+    if (estimator.count(candidate) <= maxTokens) {
+      best = candidate;
+      low = keep + 1;
+    } else {
+      high = keep - 1;
+    }
+  }
+  return { content: best, originalTokens, truncated: true };
 }
 
 /** One calibration sample: a text and its measured token length. */
