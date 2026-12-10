@@ -106,6 +106,15 @@ renamed.
   matches `prerendered`).
 - `--pin` no longer loses its match to add-time pruning under a tight budget.
 
+### Compatibility
+
+- 0.1.0 items and state JSON load unchanged. `priority` defaults to `0`.
+- No runtime dependencies were added. `dist` is still ESM plus CJS plus types.
+- New exports: `BudgetDecision`, `BudgetPlan`, `ExportOptions`, `PinOptions`,
+  `GuardConfig`, `CONFIG_FILE_NAMES`, `parseConfig`, `stripJsonComments`,
+  `ParsedTranscript`, `parseTranscriptDetailed`, provider adapters and their
+  types.
+
 ## [0.1.0]
 
 First public release.
