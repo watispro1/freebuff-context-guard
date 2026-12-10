@@ -8,7 +8,7 @@
  * Inject a real tokenizer by implementing {@link TokenEstimator} and passing it
  * as `tokenizer` to the guard or to {@link createHeuristicEstimator}.
  */
-import type { ContextItem, ModelFamily, TokenEstimator } from "./types.js";
+import type { ContextItem, ImageDetail, ModelFamily, TokenEstimator } from "./types.js";
 import { InvalidItemError } from "./errors.js";
 
 /** Character-per-token profile for one model family. */
@@ -31,6 +31,9 @@ export const MODEL_PROFILES: Readonly<Record<ModelFamily, TokenProfile>> = Objec
   claude: { label: "Anthropic Claude family", proseCharsPerToken: 4.2, codeCharsPerToken: 3.4, itemOverhead: 4 },
   deepseek: { label: "DeepSeek family", proseCharsPerToken: 4.3, codeCharsPerToken: 3.45, itemOverhead: 4 },
   llama: { label: "Meta Llama family", proseCharsPerToken: 4.0, codeCharsPerToken: 3.2, itemOverhead: 4 },
+  gemini: { label: "Google Gemini family", proseCharsPerToken: 4.1, codeCharsPerToken: 3.4, itemOverhead: 4 },
+  mistral: { label: "Mistral family", proseCharsPerToken: 4.3, codeCharsPerToken: 3.5, itemOverhead: 4 },
+  qwen: { label: "Alibaba Qwen family", proseCharsPerToken: 4.2, codeCharsPerToken: 3.4, itemOverhead: 4 },
   generic: { label: "Generic / mixed", proseCharsPerToken: 4.4, codeCharsPerToken: 3.5, itemOverhead: 4 },
 });
 
@@ -40,6 +43,9 @@ export const MODEL_FAMILIES: readonly ModelFamily[] = Object.freeze([
   "claude",
   "deepseek",
   "llama",
+  "gemini",
+  "mistral",
+  "qwen",
   "generic",
 ]);
 
@@ -141,6 +147,20 @@ const ITEM_LABEL_OVERHEAD: Readonly<Record<ContextItem["kind"], number>> = Objec
   file: 8,
   "tool-result": 6,
   "plan-step": 3,
+  image: 4,
+});
+
+/**
+ * Fixed token cost per image, by detail hint.
+ *
+ * Images cost a fixed price in most APIs, not a price per byte. These values
+ * follow the published OpenAI ballpark: 85 tokens for `low`, 765 for `high`,
+ * and a middle value for `auto`.
+ */
+export const IMAGE_TOKEN_COST: Readonly<Record<ImageDetail, number>> = Object.freeze({
+  low: 85,
+  auto: 340,
+  high: 765,
 });
 
 /**
@@ -155,6 +175,12 @@ const ITEM_LABEL_OVERHEAD: Readonly<Record<ContextItem["kind"], number>> = Objec
  */
 export function estimateItemTokens(estimator: TokenEstimator, item: ContextItem): number {
   const overhead = ITEM_LABEL_OVERHEAD[item.kind] ?? 4;
+  if (item.kind === "image") {
+    const fixed = IMAGE_TOKEN_COST[item.detail ?? "auto"] ?? IMAGE_TOKEN_COST.auto;
+    const caption = item.content ? estimator.count(item.content) : 0;
+    const link = estimator.count(item.url);
+    return Math.max(1, fixed + caption + link + overhead);
+  }
   let structural = 0;
   switch (item.kind) {
     case "message":

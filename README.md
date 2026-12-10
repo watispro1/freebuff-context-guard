@@ -126,16 +126,19 @@ Run `fcg --help` for the same list.
 | Flag | Meaning | Default |
 | --- | --- | --- |
 | `-i, --input <file>` | Read the transcript from a file. `-` means stdin. | stdin |
-| `-f, --format <fmt>` | `json`, `jsonl` or `auto` | `auto` |
+| `-f, --format <fmt>` | `json`, `jsonl`, `auto` or `device` | `auto` |
 | `-s, --strategy <name>` | `recency-role`, `importance`, `semantic`, `composite`, or a name from `--load` state | `recency-role` |
 | `--tokens <n>` | Hard token budget | `4000` |
 | `--max-items <n>` | Maximum exported items | unlimited |
+| `--max-item-tokens <n>` | Cut one file excerpt or tool result to n content tokens | none |
+| `--offload <n>` | Keep the last n dropped items for recall | `0` |
+| `--replace-files` | Keep only the newest excerpt per file path | off |
 | `--pin <path>` | Pin file items that match a path. Repeatable. | none |
 | `--pin-symbol <name>` | Pin items that contain a symbol. Repeatable. | none |
 | `--term <word>` | Pin items that contain a term. Repeatable. | none |
 | `--pin-priority <n>` | Priority to set on matched pins | `0` |
 | `--goal <text>` | Goal string for semantic scoring | none |
-| `--model <family>` | `gpt`, `claude`, `deepseek`, `llama`, `generic` | `generic` |
+| `--model <family>` | `gpt`, `claude`, `deepseek`, `llama`, `gemini`, `mistral`, `qwen`, `generic` | `generic` |
 | `-o, --out <fmt>` | `text` or `json` | `text` |
 | `--json` | Same as `--out json` | off |
 | `--pretty` | Indent JSON output | off |
@@ -160,6 +163,9 @@ allowed. Flags override config values.
   // .fcgrc
   "tokens": 4000,
   "maxItems": 40,
+  "maxItemTokens": 800,
+  "offload": 50,
+  "replaceFiles": false,
   "strategy": "composite",
   "model": "gpt",
   "goal": "fix the auth test",
@@ -175,7 +181,8 @@ allowed. Flags override config values.
 ```
 
 Accepted aliases: `maxTokens` / `max-tokens` / `budget` for `tokens`;
-`max-items` for `maxItems`; `pins` / `paths` for `pin`; `pin-symbols` /
+`max-items` for `maxItems`; `max-item-tokens` for `maxItemTokens`;
+`replace-files` for `replaceFiles`; `pins` / `paths` for `pin`; `pin-symbols` /
 `symbols` for `pinSymbols`; `pin-priority` for `pinPriority`; `output` for
 `out`. Unknown keys are an error, so a typo cannot silently change a budget.
 
@@ -248,10 +255,11 @@ Kinds:
 | `file` | `path`, `content`, `startLine?`, `endLine?`, `symbol?` |
 | `tool-result` | `tool`, `content`, `isError?` |
 | `plan-step` | `content`, `step`, `status?` (`pending`, `active`, `done`) |
+| `image` | `url`, `content` (caption), `mediaType?`, `detail?` (`low`, `high`, `auto`) |
 
-Add with `addMessage`, `addFileChunk`, `addToolResult`, `addPlanStep`, or the
-discriminated union `add({ kind: "file", ... })`. Every add method returns the
-created item and rejects malformed data with a typed error.
+Add with `addMessage`, `addFileChunk`, `addToolResult`, `addPlanStep`, `addImage`,
+or the discriminated union `add({ kind: "file", ... })`. Every add method returns
+the created item and rejects malformed data with a typed error.
 
 ### Budget rules
 
@@ -302,6 +310,41 @@ if (dropped[0]) guard.recall(dropped[0].id);
 
 The truncation is applied when the item is added. The full text is not kept.
 Offloaded items are not saved in state.
+
+### Images and device streams
+
+An `image` item stores a link, a caption and a detail hint, not the pixels. The
+token cost is fixed per detail level, so a screenshot can be budgeted, pinned
+and dropped like any other item. `IMAGE_TOKEN_COST` holds the numbers: 85 for
+`low`, 340 for `auto` and 765 for `high`.
+
+```ts
+guard.addImage({ url: "https://example.com/login.png", content: "login screen", detail: "high" });
+guard.add({ kind: "image", url: "shot.png", pinned: true });
+```
+
+A device stream is a list of short text events from anything that can send
+text: a phone, a watch, an accessibility keyboard, or a brain-computer
+interface such as Neuralink. Neuralink publishes no public API, so this adapter
+takes plain JSON instead of a vendor call.
+
+```ts
+import { deviceEventsToInputs, parseDeviceStream } from "freebuff-context-guard";
+
+const { entries, warnings } = deviceEventsToInputs([
+  { text: "open the failing test", intent: "command", source: "n1" },
+  { text: "signal lost", intent: "error", source: "n1" },
+]);
+for (const entry of entries) guard.add(entry);
+
+// Or parse JSON or JSONL text first.
+const stream = parseDeviceStream('{"text":"note","intent":"note"}');
+```
+
+`command` and `note` become user messages. `error` becomes a tool result with
+`isError: true`. Each item carries `meta.deviceEvent`, `meta.intent` and, when
+known, `meta.device` and `meta.at`. The CLI reads the same text with
+`--format device`.
 
 ### Deferred trimming and streaming
 
@@ -366,8 +409,8 @@ guard.setStrategy("my-strategy");
 
 `score = 0.6 * 2^(-age/halfLife) + 0.4 * roleWeight`
 
-Role weights: system `1`, user `0.8`, file `0.75`, plan step `0.65`, tool
-result `0.5`, assistant `0.4`. Configure with
+Role weights: system `1`, user `0.8`, file `0.75`, image `0.7`, plan step
+`0.65`, tool result `0.5`, assistant `0.4`. Configure with
 `strategyOptions: { halfLife, recencyWeight, roleWeight, weights }`.
 
 ### `importance`
@@ -496,6 +539,33 @@ for (const entry of anthropicEntries) guard.add(entry);
 messages and non-message items become `user` blocks with a header, because chat
 APIs only accept system/user/assistant turns.
 
+### Gemini, Mistral and vision
+
+```ts
+import {
+  toGeminiPayload,
+  fromGeminiContents,
+  toMistralMessages,
+  fromMistralMessages,
+  toOpenAIVisionMessages,
+} from "freebuff-context-guard";
+
+const gemini = toGeminiPayload(guard.export());
+// { systemInstruction: { parts }, contents: [{ role: "user" | "model", parts }] }
+// An image item becomes a fileData part, with the caption as a text part.
+
+const back = fromGeminiContents(gemini);             // AddItemInput[]
+const mistral = toMistralMessages(guard.export());   // OpenAI-style roles
+const fromMistral = fromMistralMessages(mistral);
+
+const vision = toOpenAIVisionMessages(guard.export());
+// Text stays a string. An image becomes an image_url part.
+```
+
+`toOpenAIMessages()` and `toMistralMessages()` keep the plain text shape, so an
+image is rendered as `[image <url>]`. Use `toOpenAIVisionMessages()` or the
+Gemini adapter when the model accepts real image parts.
+
 ---
 
 ## Integration examples
@@ -569,11 +639,15 @@ are rounded up, so the estimate is conservative.
 | `claude` | 4.2 | 3.4 |
 | `deepseek` | 4.3 | 3.45 |
 | `llama` | 4.0 | 3.2 |
+| `gemini` | 4.1 | 3.4 |
+| `mistral` | 4.3 | 3.5 |
+| `qwen` | 4.2 | 3.4 |
 | `generic` | 4.4 | 3.5 |
 
 A small fixed overhead is added per item kind for structural fields (role,
-path, tool name). Calibrated against `gpt-tokenizer` on the package source and
-a prose sample:
+path, tool name). An image costs a fixed price by detail level instead:
+`low` 85, `auto` 340, `high` 765 tokens, plus the caption and the link.
+Calibrated against `gpt-tokenizer` on the package source and a prose sample:
 
 | Profile | Mean absolute error | Direction |
 | --- | --- | --- |
@@ -608,11 +682,12 @@ trusted from the saved file.
 
 | Module | Main exports |
 | --- | --- |
-| `ContextGuard` | `add`, `addMessage`, `addFileChunk`, `replaceFileChunk`, `addToolResult`, `addPlanStep`, `appendText`, `export`, `exportWithReport`, `exportAsync`, `exportWithReportAsync`, `compact`, `compactAsync`, `explainBudget`, `pin`, `unpin`, `pinMatching`, `setPriority`, `setStrategy`, `setGoal`, `setImportance`, `setBudget`, `setTokenizer`, `stats`, `droppedItems`, `recall`, `clearOffload`, `serialize`, `toJSON`, `ContextGuard.fromJSON`, `ContextGuard.fromState` |
-| `format` | `formatPromptText`, `toChatMessages`, `toOpenAIMessages`, `toAnthropicPayload`, `fromOpenAIMessages`, `fromAnthropicMessages` |
+| `ContextGuard` | `add`, `addMessage`, `addFileChunk`, `replaceFileChunk`, `addToolResult`, `addImage`, `addPlanStep`, `appendText`, `export`, `exportWithReport`, `exportAsync`, `exportWithReportAsync`, `compact`, `compactAsync`, `explainBudget`, `pin`, `unpin`, `pinMatching`, `setPriority`, `setStrategy`, `setGoal`, `setImportance`, `setBudget`, `setTokenizer`, `stats`, `droppedItems`, `recall`, `clearOffload`, `serialize`, `toJSON`, `ContextGuard.fromJSON`, `ContextGuard.fromState` |
+| `format` | `formatPromptText`, `toChatMessages`, `toOpenAIMessages`, `toOpenAIVisionMessages`, `toAnthropicPayload`, `toGeminiPayload`, `toMistralMessages`, `fromOpenAIMessages`, `fromAnthropicMessages`, `fromGeminiContents`, `fromMistralMessages` |
+| `device` | `deviceEventsToInputs`, `parseDeviceStream` |
 | `ingest` | `parseTranscript`, `parseTranscriptDetailed`, `normalizeEntry`, `detectFormat`, `ingestEntries` |
 | `config` | `parseConfig`, `stripJsonComments`, `CONFIG_FILE_NAMES` |
-| `tokens` | `createHeuristicEstimator`, `heuristicCount`, `estimateItemTokens`, `truncateContent`, `TRUNCATION_MARKER`, `calibrate`, `MODEL_PROFILES`, `MODEL_FAMILIES` |
+| `tokens` | `createHeuristicEstimator`, `heuristicCount`, `estimateItemTokens`, `truncateContent`, `TRUNCATION_MARKER`, `IMAGE_TOKEN_COST`, `calibrate`, `MODEL_PROFILES`, `MODEL_FAMILIES` |
 | `scoring` | `createRecencyRoleStrategy`, `createImportanceStrategy`, `createSemanticStrategy`, `createCompositeStrategy`, `StrategyRegistry` |
 | `serialization` | `deserialize`, `STATE_VERSION`, `migrateState`, `parseState` |
 | `errors` | `ContextGuardError` and typed subclasses |
@@ -628,11 +703,24 @@ priorities, budget, strategy, goal, importance and pending evictions. Unknown
 future fields are kept under `extensions`. Version `0` flat `{ messages: [...] }`
 state is migrated automatically. Function options (summarizer, embedder, custom
 id factory) are not persisted; pass them to `fromJSON` again if you still need
-them.
+them. Image items are saved with their link, caption and detail hint.
 
 ---
 
 ## Compatibility
+
+0.4.0 is additive over 0.3.0:
+
+- New item kind `image`, with `addImage()` and `IMAGE_TOKEN_COST`.
+- New model profiles: `gemini`, `mistral` and `qwen`.
+- New adapters: `toGeminiPayload`, `fromGeminiContents`, `toMistralMessages`,
+  `fromMistralMessages` and `toOpenAIVisionMessages`.
+- New `device` module for device streams, and `--format device` in the CLI.
+- New CLI flags `--max-item-tokens`, `--offload` and `--replace-files`, with the
+  same keys in a config file.
+- `ItemKind` gained `"image"`. Code that switches over every kind must add a
+  case; nothing else changed shape.
+- No runtime dependency was added.
 
 0.3.0 is additive over 0.2.0:
 
@@ -677,7 +765,7 @@ and `npm run verify` on every push to `main` and on every pull request
 (`.github/workflows/ci.yml`, Node 20). A pull request branch must be up to date
 with `main` before it can merge, so CI always tests the latest `main`.
 
-93 tests. Node.js 20 or newer. Keep the package free of runtime dependencies.
+118 tests. Node.js 20 or newer. Keep the package free of runtime dependencies.
 
 See [CONTRIBUTING.md](CONTRIBUTING.md) for the rules.
 
