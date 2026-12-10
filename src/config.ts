@@ -60,6 +60,12 @@ export interface GuardConfig {
   terms: string[];
   /** Priority applied to pinned items. */
   pinPriority?: number;
+  /** Content token limit for file excerpts and tool results. */
+  maxItemTokens?: number;
+  /** Number of dropped items kept for recall. */
+  offload?: number;
+  /** Keep only the newest excerpt per file path. */
+  replaceFiles?: boolean;
 }
 
 function isRecord(value: unknown): value is Record<string, unknown> {
@@ -123,6 +129,14 @@ function readPositiveInteger(value: unknown, key: string, source: string): numbe
   return value;
 }
 
+function readNonNegativeInteger(value: unknown, key: string, source: string): number | undefined {
+  if (value === undefined) return undefined;
+  if (typeof value !== "number" || !Number.isInteger(value) || value < 0) {
+    throw new CliConfigError(`"${key}" must be a non-negative integer.`, source);
+  }
+  return value;
+}
+
 function readInteger(value: unknown, key: string, source: string): number | undefined {
   if (value === undefined) return undefined;
   if (typeof value !== "number" || !Number.isInteger(value)) {
@@ -160,6 +174,9 @@ const KNOWN_KEYS: ReadonlySet<string> = new Set([
   "pinSymbols", "pin-symbols", "symbols",
   "terms", "term",
   "pinPriority", "pin-priority",
+  "maxItemTokens", "max-item-tokens",
+  "offload",
+  "replaceFiles", "replace-files",
 ]);
 
 /**
@@ -200,6 +217,13 @@ export function parseConfig(text: string, source = ".fcgrc"): GuardConfig {
   const pretty = readBoolean(parsed.pretty, "pretty", source);
   const explain = readBoolean(parsed.explain, "explain", source);
   const pinPriority = readInteger(parsed.pinPriority ?? parsed["pin-priority"], "pinPriority", source);
+  const maxItemTokens = readPositiveInteger(
+    parsed.maxItemTokens ?? parsed["max-item-tokens"],
+    "maxItemTokens",
+    source,
+  );
+  const offload = readNonNegativeInteger(parsed.offload, "offload", source);
+  const replaceFiles = readBoolean(parsed.replaceFiles ?? parsed["replace-files"], "replaceFiles", source);
 
   let model: ModelFamily | undefined;
   const modelValue = readString(parsed.model, "model", source);
@@ -213,8 +237,8 @@ export function parseConfig(text: string, source = ".fcgrc"): GuardConfig {
   let format: IngestFormat | undefined;
   const formatValue = readString(parsed.format, "format", source);
   if (formatValue !== undefined) {
-    if (formatValue !== "auto" && formatValue !== "json" && formatValue !== "jsonl") {
-      throw new CliConfigError(`"format" must be auto, json or jsonl.`, source);
+    if (formatValue !== "auto" && formatValue !== "json" && formatValue !== "jsonl" && formatValue !== "device") {
+      throw new CliConfigError(`"format" must be auto, json, jsonl or device.`, source);
     }
     format = formatValue;
   }
@@ -239,6 +263,9 @@ export function parseConfig(text: string, source = ".fcgrc"): GuardConfig {
     ...(pretty !== undefined ? { pretty } : {}),
     ...(explain !== undefined ? { explain } : {}),
     ...(pinPriority !== undefined ? { pinPriority } : {}),
+    ...(maxItemTokens !== undefined ? { maxItemTokens } : {}),
+    ...(offload !== undefined ? { offload } : {}),
+    ...(replaceFiles !== undefined ? { replaceFiles } : {}),
     pins: readStringArray(parsed.pin ?? parsed.pins ?? parsed.paths, "pin", source),
     pinSymbols: readStringArray(parsed.pinSymbols ?? parsed["pin-symbols"] ?? parsed.symbols, "pinSymbols", source),
     terms: readStringArray(parsed.terms ?? parsed.term, "terms", source),
