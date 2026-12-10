@@ -4,6 +4,48 @@ All notable changes to this project are documented here. The format follows
 [Keep a Changelog](https://keepachangelog.com/en/1.1.0/), and this project uses
 [Semantic Versioning](https://semver.org/spec/v2.0.0.html).
 
+## [0.4.0] - 2026-12-10
+
+Additive release. Every 0.3.0 call keeps working, and 0.3.0 state files load
+without changes. One type grew: `ItemKind` now includes `"image"`.
+
+### Added
+
+- **`image` items.** `addImage({ url, content, mediaType, detail })` stores a
+  link and a caption, not the pixels. The token cost is fixed per detail level
+  (`IMAGE_TOKEN_COST`: 85 for `low`, 340 for `auto`, 765 for `high`) plus the
+  caption and link. Images can be pinned, prioritized, dropped and saved in
+  state like every other item. `maxItemTokens` does not cut an image.
+- **Device streams.** `deviceEventsToInputs()` and `parseDeviceStream()` turn
+  short text events from a phone, a watch, an accessibility keyboard or a
+  brain-computer interface such as Neuralink into guard items. Neuralink has no
+  public API, so the adapter takes plain JSON or JSONL. Commands and notes
+  become user messages; errors become tool results. The CLI reads the same text
+  with `--format device`.
+- **Three model profiles.** `gemini`, `mistral` and `qwen` join `gpt`, `claude`,
+  `deepseek`, `llama` and `generic`.
+- **Gemini and Mistral adapters.** `toGeminiPayload()`, `fromGeminiContents()`,
+  `toMistralMessages()` and `fromMistralMessages()`. Gemini images become
+  `fileData` parts.
+- **OpenAI vision adapter.** `toOpenAIVisionMessages()` returns text and
+  `image_url` content parts. `toOpenAIMessages()` keeps its text-only shape.
+- **CLI flags for 0.3.0 options.** `--max-item-tokens`, `--offload` and
+  `--replace-files`, plus `maxItemTokens`, `offload` and `replaceFiles` in a
+  config file. `--format` accepts `device`.
+
+### Changed
+
+- The CLI and `package.json` report 0.4.0.
+- 25 new tests (118 total), covering image items, device streams, the new
+  profiles, the Gemini, Mistral and vision adapters, and the new CLI flags.
+
+### Compatibility
+
+- `ItemKind` gained `"image"`. A `switch` that handles every kind needs a case
+  for it. No existing field changed type or meaning.
+- No runtime dependency was added. Offloaded items and device metadata are
+  saved in state only as part of the items they belong to.
+
 ## [0.3.0] - 2026-12-10
 
 Additive release. Every 0.2.0 call keeps working, and 0.2.0 state files load
