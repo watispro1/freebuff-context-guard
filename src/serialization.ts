@@ -8,6 +8,8 @@
 import type {
   ContextItem,
   ContextGuardOptions,
+  DedupeOptions,
+  EvictionReason,
   EvictionRecord,
   ImportanceSpec,
   ItemKind,
@@ -42,6 +44,12 @@ export interface SerializedGuardOptions {
   strategyOptions: Record<string, unknown>;
   /** Content token limit for file excerpts and tool results, when set. */
   maxItemTokens?: number;
+  /** True when system messages are protected. */
+  protectSystem?: boolean;
+  /** Duplicate merging options, when enabled. */
+  dedupe?: DedupeOptions;
+  /** Per-kind sub-budgets, when set. */
+  kindBudgets?: Partial<Record<ItemKind, number>>;
 }
 
 /** Persisted guard state, schema version 1. */
@@ -75,6 +83,16 @@ export interface MigrateOptions {
 const KINDS: ReadonlySet<ItemKind> = new Set(["message", "file", "tool-result", "plan-step", "image"]);
 const ROLES: ReadonlySet<MessageRole> = new Set(["system", "user", "assistant", "tool"]);
 const STATUSES: ReadonlySet<PlanStepStatus> = new Set(["pending", "active", "done"]);
+const REASONS: ReadonlySet<EvictionReason> = new Set([
+  "token-budget",
+  "item-limit",
+  "kind-budget",
+  "expired",
+  "duplicate",
+  "manual",
+  "replaced-by-summary",
+]);
+const ORIGINS: ReadonlySet<EvictionRecord["origin"]> = new Set(["add", "export", "compact", "manual"]);
 
 function isRecord(value: unknown): value is Record<string, unknown> {
   return typeof value === "object" && value !== null && !Array.isArray(value);
@@ -147,6 +165,12 @@ export function normalizePersistedItem(raw: unknown, index: number): ContextItem
   const pinned = raw.pinned === true;
   const priority = asNumber(raw.priority) ?? 0;
   const meta = asMeta(raw.meta);
+  const expiresAt = asNumber(raw.expiresAt);
+  const addedAt = asNumber(raw.addedAt);
+  const expiry = {
+    ...(expiresAt !== undefined ? { expiresAt } : {}),
+    ...(addedAt !== undefined ? { addedAt } : {}),
+  };
 
   switch (kind) {
     case "file": {
@@ -161,6 +185,7 @@ export function normalizePersistedItem(raw: unknown, index: number): ContextItem
         pinned,
         priority,
         meta,
+        ...expiry,
         path: typeof raw.path === "string" ? raw.path : asString(raw.file) || "unknown",
         content,
         ...(startLine !== undefined ? { startLine } : {}),
@@ -178,6 +203,7 @@ export function normalizePersistedItem(raw: unknown, index: number): ContextItem
         pinned,
         priority,
         meta,
+        ...expiry,
         tool: typeof raw.tool === "string" ? raw.tool : asString(raw.name) || "tool",
         content,
         ...(isError !== undefined ? { isError } : {}),
@@ -196,6 +222,7 @@ export function normalizePersistedItem(raw: unknown, index: number): ContextItem
         pinned,
         priority,
         meta,
+        ...expiry,
         url,
         ...(typeof raw.mediaType === "string" ? { mediaType: raw.mediaType } : {}),
         content: typeof raw.caption === "string" ? raw.caption : content,
@@ -214,6 +241,7 @@ export function normalizePersistedItem(raw: unknown, index: number): ContextItem
         pinned,
         priority,
         meta,
+        ...expiry,
         step: asNumber(raw.step) ?? index + 1,
         content,
         ...(status !== undefined ? { status } : {}),
@@ -229,6 +257,7 @@ export function normalizePersistedItem(raw: unknown, index: number): ContextItem
         pinned,
         priority,
         meta,
+        ...expiry,
         role: normalizeRole(raw, kind),
         content,
         ...(name !== undefined ? { name } : {}),
@@ -246,9 +275,22 @@ function normalizeOptions(raw: Record<string, unknown>): SerializedGuardOptions 
   const modelCandidate = typeof options.model === "string" && MODEL_FAMILIES.includes(options.model as ModelFamily)
     ? (options.model as ModelFamily)
     : "generic";
-  const maxItemsRaw = options.maxItems ?? raw.maxItems;
-  const maxItems = asNumber(maxItemsRaw) ?? null;
+  if (!(maxTokens > 0)) {
+    throw new StateMigrationError(`State has a non-positive \`options.maxTokens\` (${maxTokens}).`);
+  }
+  const maxItemsRaw = asNumber(options.maxItems ?? raw.maxItems);
+  // An unusable item limit (0, negative, fractional) means "unlimited" rather
+  // than a constructor error on restore.
+  const maxItems = maxItemsRaw !== undefined && Number.isInteger(maxItemsRaw) && maxItemsRaw >= 1 ? maxItemsRaw : null;
   const maxItemTokens = asNumber(options.maxItemTokens);
+  const kindBudgets: Partial<Record<ItemKind, number>> = {};
+  if (isRecord(options.kindBudgets)) {
+    for (const [kind, value] of Object.entries(options.kindBudgets)) {
+      const budget = asNumber(value);
+      if (KINDS.has(kind as ItemKind) && budget !== undefined && budget >= 0) kindBudgets[kind as ItemKind] = budget;
+    }
+  }
+  const dedupe = options.dedupe === true ? {} : isRecord(options.dedupe) ? (options.dedupe as DedupeOptions) : undefined;
   return {
     maxTokens,
     maxItems,
@@ -263,6 +305,9 @@ function normalizeOptions(raw: Record<string, unknown>): SerializedGuardOptions 
         ? options.strategyConfig
         : {},
     ...(maxItemTokens !== undefined && maxItemTokens > 0 ? { maxItemTokens } : {}),
+    ...(options.protectSystem === true ? { protectSystem: true } : {}),
+    ...(dedupe !== undefined ? { dedupe } : {}),
+    ...(Object.keys(kindBudgets).length > 0 ? { kindBudgets } : {}),
   };
 }
 
@@ -302,8 +347,14 @@ export function migrateState(input: unknown, migrateOptions: MigrateOptions = {}
     tokens: asNumber(record.tokens) ?? 0,
     score: asNumber(record.score) ?? 0,
     parts: isRecord(record.parts) ? (record.parts as Record<string, number>) : {},
-    reason: (typeof record.reason === "string" ? record.reason : "token-budget") as EvictionRecord["reason"],
-    origin: (typeof record.origin === "string" ? record.origin : "export") as EvictionRecord["origin"],
+    reason: (typeof record.reason === "string" && REASONS.has(record.reason as EvictionReason)
+      ? record.reason
+      : "token-budget") as EvictionReason,
+    origin: (typeof record.origin === "string" && ORIGINS.has(record.origin as EvictionRecord["origin"])
+      ? record.origin
+      : "export") as EvictionRecord["origin"],
+    ...(typeof record.detail === "string" ? { detail: record.detail } : {}),
+    ...(asNumber(record.at) !== undefined ? { at: asNumber(record.at) as number } : {}),
   }));
   const summariesRaw = Array.isArray(input.summaries) ? input.summaries : [];
   const summaries = summariesRaw.filter(isRecord).map((record) => ({
@@ -372,6 +423,9 @@ export function stateToGuardOptions(
     weights: state.options.weights,
     strategyOptions: state.options.strategyOptions,
     ...(state.options.maxItemTokens !== undefined ? { maxItemTokens: state.options.maxItemTokens } : {}),
+    ...(state.options.protectSystem ? { protectSystem: true } : {}),
+    ...(state.options.dedupe ? { dedupe: state.options.dedupe } : {}),
+    ...(state.options.kindBudgets ? { kindBudgets: state.options.kindBudgets } : {}),
     ...overrides,
   };
 }

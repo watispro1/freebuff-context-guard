@@ -7,12 +7,15 @@ import { clamp01 } from "./utils.js";
 import { createRecencyRoleStrategy, type RecencyRoleOptions } from "./recency-role.js";
 import { createImportanceStrategy } from "./importance.js";
 import { createSemanticStrategy, type SemanticOptions } from "./semantic.js";
+import { createPriorityStrategy, createTtlStrategy } from "./priority-ttl.js";
 
 /** Default weights for the three parts. They are normalized at runtime. */
 export const DEFAULT_COMPOSITE_WEIGHTS: Readonly<Required<CompositeWeights>> = Object.freeze({
   recencyRole: 0.45,
   importance: 0.3,
   semantic: 0.25,
+  priority: 0,
+  ttl: 0,
 });
 
 /** Options for {@link createCompositeStrategy}. */
@@ -25,6 +28,10 @@ export interface CompositeOptions {
   importance?: ScoringStrategy;
   /** Override the semantic sub-strategy. */
   semantic?: ScoringStrategy;
+  /** Override the priority sub-strategy. */
+  priority?: ScoringStrategy;
+  /** Override the ttl sub-strategy. */
+  ttl?: ScoringStrategy;
   /** Options forwarded to the built-in recency-role strategy. */
   recencyRoleOptions?: RecencyRoleOptions;
   /** Options forwarded to the built-in semantic strategy. */
@@ -32,7 +39,7 @@ export interface CompositeOptions {
 }
 
 interface Part {
-  readonly key: "recencyRole" | "importance" | "semantic";
+  readonly key: keyof Required<CompositeWeights>;
   readonly strategy: ScoringStrategy;
   readonly weight: number;
 }
@@ -40,7 +47,8 @@ interface Part {
 /**
  * Create the `composite` strategy.
  *
- * `score = (w1 * recency + w2 * importance + w3 * semantic) / (w1 + w2 + w3)`
+ * `score = Σ wᵢ · partᵢ / Σ wᵢ` over `recencyRole`, `importance`, `semantic`,
+ * `priority` and `ttl`. The last two default to weight `0`.
  *
  * Every sub-strategy returns a value in `[0, 1]`, so no extra normalization is
  * needed. Normal weights are exposed in the score explanation.
@@ -54,10 +62,10 @@ export function createCompositeStrategy(options: CompositeOptions = {}): Scoring
       throw new StrategyConfigurationError(`composite: weight "${key}" must be a non-negative number.`);
     }
   }
-  const sum = weights.recencyRole + weights.importance + weights.semantic;
+  const sum = weights.recencyRole + weights.importance + weights.semantic + weights.priority + weights.ttl;
   if (sum <= 0) throw new StrategyConfigurationError("composite: at least one weight must be > 0.");
 
-  const parts: readonly Part[] = [
+  const allParts: readonly Part[] = [
     {
       key: "recencyRole",
       strategy: options.recencyRole ?? createRecencyRoleStrategy(options.recencyRoleOptions),
@@ -73,7 +81,22 @@ export function createCompositeStrategy(options: CompositeOptions = {}): Scoring
       strategy: options.semantic ?? createSemanticStrategy(options.semanticOptions),
       weight: weights.semantic / sum,
     },
+    {
+      key: "priority",
+      strategy: options.priority ?? createPriorityStrategy(),
+      weight: weights.priority / sum,
+    },
+    {
+      key: "ttl",
+      strategy: options.ttl ?? createTtlStrategy(),
+      weight: weights.ttl / sum,
+    },
   ];
+  // The three original parts always appear in explanations; priority and ttl only
+  // when they carry weight, so existing reports keep their shape.
+  const parts = allParts.filter(
+    (part) => part.key === "recencyRole" || part.key === "importance" || part.key === "semantic" || part.weight > 0,
+  );
 
   function evaluate(item: ContextItem, ctx: ScoreContext): { total: number; parts: Record<string, number>; notes: string[] } {
     const partScores: Record<string, number> = {};
