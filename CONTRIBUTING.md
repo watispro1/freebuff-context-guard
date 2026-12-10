@@ -10,6 +10,9 @@ npm run typecheck
 npm test
 ```
 
+`npm install` is the supported path. This repository does not commit a
+lockfile, so use `npm install`, not `npm ci`.
+
 Node.js 20 or newer is required. The package has no runtime dependencies; keep it
 that way. Dev-only tools (TypeScript, tsup, vitest, gpt-tokenizer) are fine.
 
