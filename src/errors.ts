@@ -1,4 +1,6 @@
 /**
+ * A price value is not a usable number. */
+/**
  * Typed errors. Normal eviction paths never throw: eviction is reported, not
  * raised. These errors are for invalid configuration and invalid state only.
  */
@@ -69,6 +71,13 @@ export class IngestError extends ContextGuardError {
   constructor(message: string, line = 0, options?: { cause?: unknown }) {
     super(line > 0 ? `Line ${line}: ${message}` : message, "ERR_INGEST", options);
     this.line = line;
+  }
+}
+
+/** A price value is not a usable number. */
+export class InvalidPriceError extends ContextGuardError {
+  constructor(message: string) {
+    super(message, "ERR_INVALID_PRICE");
   }
 }
 

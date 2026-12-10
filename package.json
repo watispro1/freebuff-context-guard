@@ -1,7 +1,7 @@
 {
   "name": "freebuff-context-guard",
-  "version": "0.4.0",
-  "description": "Budget-bounded context and memory buffer for AI coding agents: typed items, priorities, pluggable eviction scoring, summarization, provider adapters, token estimation and a configurable CLI.",
+  "version": "0.5.0",
+  "description": "Budget-bounded context and memory buffer for AI coding agents: typed items, priorities, pluggable eviction scoring, summarization, provider adapters, token estimation, cost estimates, an MCP server and a configurable CLI.",
   "keywords": [
     "llm",
     "context",
@@ -37,10 +37,16 @@
       "import": "./dist/cli.js",
       "require": "./dist/cli.cjs"
     },
+    "./mcp": {
+      "types": "./dist/mcp.d.ts",
+      "import": "./dist/mcp.js",
+      "require": "./dist/mcp.cjs"
+    },
     "./package.json": "./package.json"
   },
   "bin": {
-    "fcg": "dist/cli.js"
+    "fcg": "dist/cli.js",
+    "fcg-mcp": "dist/mcp.js"
   },
   "files": [
     "dist",
@@ -63,6 +69,8 @@
     "prepublishOnly": "npm run verify",
     "bench": "node scripts/bench.mjs",
     "prebench": "npm run build",
+    "replay": "node scripts/replay.mjs",
+    "prereplay": "npm run build",
     "example": "node examples/agent-loop.mjs",
     "preexample": "npm run build"
   },
