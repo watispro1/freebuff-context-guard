@@ -16,11 +16,13 @@ import { CliConfigError, CliUsageError, ContextGuardError } from "./errors.js";
 import { ContextGuard } from "./buffer.js";
 import { MODEL_FAMILIES } from "./tokens.js";
 import { detectFormat, parseTranscriptDetailed, type IngestFormat } from "./ingest.js";
+import { parseDeviceStream } from "./device.js";
+import { normalizePath } from "./scoring/utils.js";
 import { formatPromptText } from "./format.js";
 import { CONFIG_FILE_NAMES, parseConfig, type GuardConfig } from "./config.js";
 
 /** CLI version, matched to `package.json`. */
-export const CLI_VERSION = "0.3.0";
+export const CLI_VERSION = "0.4.0";
 
 /** Parsed command line options. */
 export interface CliOptions {
@@ -42,6 +44,12 @@ export interface CliOptions {
   terms: string[];
   /** Priority applied to pinned items. */
   pinPriority?: number;
+  /** Content token limit for file excerpts and tool results. */
+  maxItemTokens?: number;
+  /** Number of dropped items kept for recall. */
+  offload?: number;
+  /** Keep only the newest excerpt per file path. */
+  replaceFiles: boolean;
   /** Goal string for the semantic strategy. */
   goal?: string;
   /** Model family. */
@@ -77,23 +85,30 @@ Input
   JSON array, or an object with "items", "messages", "events" or "trace".
   JSONL: one entry per line. Blank lines and // comments are skipped.
   Entries may be { role, content }, { type: "tool_result", tool, content },
-  { type: "file", path, content }, { type: "plan", content } or normalized
-  items with "kind". Meta/start/end lines are skipped. OpenAI tool_calls and
-  Anthropic tool_use/tool_result content blocks are flattened to text.
+  { type: "file", path, content }, { type: "image", url, caption },
+  { type: "plan", content } or normalized items with "kind". Meta/start/end
+  lines are skipped. OpenAI tool_calls and Anthropic tool_use/tool_result
+  content blocks are flattened to text.
   Use - as the file name to read stdin explicitly.
+  A device stream (-f device) is JSON or JSONL of { text, at, source, intent }.
+  Use it for short events from a phone, a watch or a brain-computer interface.
 
 Options
   -i, --input <file>       Read the transcript from a file (default: stdin)
-  -f, --format <fmt>       json | jsonl | auto        (default: auto)
+  -f, --format <fmt>       json | jsonl | auto | device  (default: auto)
   -s, --strategy <name>    recency-role | importance | semantic | composite
       --tokens <n>         Token budget               (default: 4000)
       --max-items <n>      Maximum exported items     (default: unlimited)
+      --max-item-tokens <n>  Cut file and tool content to n tokens
+      --offload <n>        Keep the last n dropped items for recall
+      --replace-files      Keep only the newest excerpt per file path
       --pin <path>         Pin items that match a path (repeatable)
       --pin-symbol <name>  Pin items that match a symbol (repeatable)
       --term <word>        Pin items that match a term (repeatable)
       --pin-priority <n>   Priority to set on pinned items
       --goal <text>        Goal string for semantic scoring
-      --model <family>     gpt | claude | deepseek | llama | generic
+      --model <family>     gpt | claude | deepseek | llama | gemini |
+                           mistral | qwen | generic
   -o, --out <fmt>          json | text                (default: text)
       --json               Same as --out json
       --pretty             Indent JSON output
@@ -110,7 +125,8 @@ Config file
   ${CONFIG_FILE_NAMES.join(", ")}.
   JSON with optional // and /* */ comments. Keys: tokens, maxItems, strategy,
   model, goal, format, out, pretty, explain, pin, pinSymbols, terms,
-  pinPriority. Flags override config values.
+  pinPriority, maxItemTokens, offload, replaceFiles. Flags override config
+  values.
 
 Exit codes
   0  success
@@ -157,6 +173,7 @@ export function parseArgs(argv: readonly string[], base: Partial<CliOptions> = {
     pins: [],
     pinSymbols: [],
     terms: [],
+    replaceFiles: false,
     noConfig: false,
     explain: false,
     pretty: false,
@@ -214,8 +231,8 @@ export function parseArgs(argv: readonly string[], base: Partial<CliOptions> = {
       case "-f":
       case "--format": {
         const value = needValue(argv, i, arg);
-        if (value !== "json" && value !== "jsonl" && value !== "auto") {
-          throw new CliUsageError(`Unknown format "${value}". Use json, jsonl or auto.`);
+        if (value !== "json" && value !== "jsonl" && value !== "auto" && value !== "device") {
+          throw new CliUsageError(`Unknown format "${value}". Use json, jsonl, auto or device.`);
         }
         options.format = value;
         i += 1;
@@ -233,6 +250,23 @@ export function parseArgs(argv: readonly string[], base: Partial<CliOptions> = {
       case "--max-items":
         options.maxItems = parsePositiveInt(needValue(argv, i, arg), arg);
         i += 1;
+        break;
+      case "--max-item-tokens":
+        options.maxItemTokens = parsePositiveInt(needValue(argv, i, arg), arg);
+        i += 1;
+        break;
+      case "--offload": {
+        const value = needValue(argv, i, arg);
+        const parsed = Number(value);
+        if (!Number.isInteger(parsed) || parsed < 0) {
+          throw new CliUsageError(`Flag ${arg} needs a non-negative integer, got "${value}".`);
+        }
+        options.offload = parsed;
+        i += 1;
+        break;
+      }
+      case "--replace-files":
+        options.replaceFiles = true;
         break;
       case "--pin":
         options.pins.push(needValue(argv, i, arg));
@@ -345,6 +379,9 @@ function configToOptions(config: GuardConfig): Partial<CliOptions> {
     ...(config.pretty !== undefined ? { pretty: config.pretty } : {}),
     ...(config.explain !== undefined ? { explain: config.explain } : {}),
     ...(config.pinPriority !== undefined ? { pinPriority: config.pinPriority } : {}),
+    ...(config.maxItemTokens !== undefined ? { maxItemTokens: config.maxItemTokens } : {}),
+    ...(config.offload !== undefined ? { offload: config.offload } : {}),
+    ...(config.replaceFiles !== undefined ? { replaceFiles: config.replaceFiles } : {}),
     pins: config.pins,
     pinSymbols: config.pinSymbols,
     terms: config.terms,
@@ -444,6 +481,8 @@ export async function run(argv: readonly string[]): Promise<number> {
     if (options.maxItems !== undefined) overrides.maxItems = options.maxItems;
     if (options.goal !== undefined) overrides.goal = options.goal;
     if (options.model) overrides.model = options.model;
+    if (options.maxItemTokens !== undefined) overrides.maxItemTokens = options.maxItemTokens;
+    if (options.offload !== undefined) overrides.offload = options.offload;
     if (options.pins.length + options.pinSymbols.length + options.terms.length > 0) {
       overrides.importance = { paths: options.pins, symbols: options.pinSymbols, terms: options.terms };
     }
@@ -457,14 +496,33 @@ export async function run(argv: readonly string[]): Promise<number> {
           ...(options.strategy ? { strategy: options.strategy } : {}),
           ...(options.model ? { model: options.model } : {}),
           ...(options.goal !== undefined ? { goal: options.goal } : {}),
+          ...(options.maxItemTokens !== undefined ? { maxItemTokens: options.maxItemTokens } : {}),
+          ...(options.offload !== undefined ? { offload: options.offload } : {}),
           ...(overrides.importance ? { importance: overrides.importance } : {}),
         });
 
     if (text.trim().length > 0) {
-      const format = options.format === "auto" ? detectFormat(text) : options.format;
-      const parsed = parseTranscriptDetailed(text, { format });
-      for (const entry of parsed.entries) guard.add(entry);
-      for (const warning of parsed.warnings) process.stderr.write(`fcg: warning: ${warning}\n`);
+      if (options.format === "device") {
+        const stream = parseDeviceStream(text);
+        for (const entry of stream.entries) guard.add(entry);
+        for (const warning of stream.warnings) process.stderr.write(`fcg: warning: ${warning}\n`);
+      } else {
+        const format = options.format === "auto" ? detectFormat(text) : options.format;
+        const parsed = parseTranscriptDetailed(text, { format });
+        for (const entry of parsed.entries) guard.add(entry);
+        for (const warning of parsed.warnings) process.stderr.write(`fcg: warning: ${warning}\n`);
+      }
+    }
+
+    // Keep one excerpt per file path: the newest one wins.
+    if (options.replaceFiles) {
+      const seen = new Set<string>();
+      for (const item of [...guard.items].reverse()) {
+        if (item.kind !== "file") continue;
+        const key = normalizePath(item.path).toLowerCase();
+        if (seen.has(key)) guard.remove(item.id);
+        else seen.add(key);
+      }
     }
 
     const pinOptions = options.pinPriority !== undefined ? { priority: options.pinPriority } : {};

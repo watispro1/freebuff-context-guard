@@ -87,7 +87,11 @@ export function createImportanceStrategy(options: ImportanceOptions = {}): Scori
     let termScore = 0;
     const notes: string[] = [];
     const itemPath = item.kind === "file" ? normalizePath(item.path) : "";
-    const text = item.kind === "file" ? `${item.path}\n${item.content}` : item.content;
+    const text = item.kind === "file"
+      ? `${item.path}\n${item.content}`
+      : item.kind === "image"
+        ? `${item.url}\n${item.content}`
+        : item.content;
 
     // Paths.
     for (const path of spec.paths) {

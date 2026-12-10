@@ -64,6 +64,17 @@ describe("CLI config files", () => {
     }
   });
 
+  it("parses maxItemTokens, offload, replaceFiles and the device format", () => {
+    const config = parseConfig('{"max-item-tokens": 120, "offload": 0, "replace-files": true, "format": "device"}');
+    expect(config.maxItemTokens).toBe(120);
+    expect(config.offload).toBe(0);
+    expect(config.replaceFiles).toBe(true);
+    expect(config.format).toBe("device");
+    expect(() => parseConfig('{"maxItemTokens": 0}')).toThrowError(/positive integer/);
+    expect(() => parseConfig('{"offload": -1}')).toThrowError(/non-negative/);
+    expect(() => parseConfig('{"replaceFiles": "yes"}')).toThrowError(/replaceFiles/);
+  });
+
   it("rejects invalid JSON", () => {
     expect(() => parseConfig("{nope}")).toThrowError(/Invalid JSON/);
   });

@@ -63,6 +63,8 @@ export function itemText(item: ContextItem): string {
       return `${item.tool}\n${item.content}`;
     case "plan-step":
       return `${item.content}`;
+    case "image":
+      return `${item.url} ${item.content}`;
   }
 }
 
@@ -77,5 +79,7 @@ export function itemLabel(item: ContextItem): string {
       return `tool:${item.tool}`;
     case "plan-step":
       return `plan-step:${item.step}`;
+    case "image":
+      return `image:${basename(item.url)}`;
   }
 }

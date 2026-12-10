@@ -72,7 +72,7 @@ export interface MigrateOptions {
   estimatorName?: string;
 }
 
-const KINDS: ReadonlySet<ItemKind> = new Set(["message", "file", "tool-result", "plan-step"]);
+const KINDS: ReadonlySet<ItemKind> = new Set(["message", "file", "tool-result", "plan-step", "image"]);
 const ROLES: ReadonlySet<MessageRole> = new Set(["system", "user", "assistant", "tool"]);
 const STATUSES: ReadonlySet<PlanStepStatus> = new Set(["pending", "active", "done"]);
 
@@ -105,8 +105,10 @@ function normalizeKind(raw: Record<string, unknown>): ItemKind {
     if (kind === "file" || kind === "file_chunk" || kind === "file-chunk") return "file";
     if (kind === "tool" || kind === "tool_result" || kind === "tool-result" || kind === "toolResult") return "tool-result";
     if (kind === "plan" || kind === "plan_step" || kind === "plan-step" || kind === "planStep") return "plan-step";
+    if (kind === "image" || kind === "image_ref" || kind === "image-ref") return "image";
     if (ROLES.has(kind as MessageRole) || kind === "message") return "message";
   }
+  if (typeof raw.url === "string" || typeof raw.image === "string") return "image";
   if (isRecord(raw.args) && typeof raw.args.path === "string") return "file";
   if (typeof raw.path === "string" && typeof raw.content === "string") return "file";
   if (typeof raw.tool === "string") return "tool-result";
@@ -179,6 +181,25 @@ export function normalizePersistedItem(raw: unknown, index: number): ContextItem
         tool: typeof raw.tool === "string" ? raw.tool : asString(raw.name) || "tool",
         content,
         ...(isError !== undefined ? { isError } : {}),
+      };
+    }
+    case "image": {
+      const detail = raw.detail === "low" || raw.detail === "high" || raw.detail === "auto" ? raw.detail : undefined;
+      const url = typeof raw.url === "string"
+        ? raw.url
+        : asString(raw.image) || asString(raw.path) || "unknown";
+      return {
+        kind: "image",
+        id,
+        tokens,
+        seq,
+        pinned,
+        priority,
+        meta,
+        url,
+        ...(typeof raw.mediaType === "string" ? { mediaType: raw.mediaType } : {}),
+        content: typeof raw.caption === "string" ? raw.caption : content,
+        ...(detail !== undefined ? { detail } : {}),
       };
     }
     case "plan-step": {

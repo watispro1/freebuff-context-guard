@@ -8,7 +8,7 @@
  * - JSONL: one entry per line. Blank lines and `//` comments are skipped.
  * - Each entry may be a normalized item (`{ kind: "file", path, content }`),
  *   a chat message (`{ role, content }`, OpenAI or Anthropic style), an agent
- *   event (`{ type: "tool_result", tool, content }`), or a plan step.
+ *   event (`{ type: "tool_result", tool, content }`), an image, or a plan step.
  *
  * Provider content blocks are flattened to text:
  * `tool_use`, `tool_result`, `thinking` and `image` all become readable text.
@@ -17,7 +17,7 @@ import type { AddItemInput, MessageRole, PlanStepStatus } from "./types.js";
 import { IngestError } from "./errors.js";
 
 /** Input format for {@link parseTranscript}. */
-export type IngestFormat = "json" | "jsonl" | "auto";
+export type IngestFormat = "json" | "jsonl" | "auto" | "device";
 
 /** One normalized entry produced by the parser. */
 export type IngestEntry = AddItemInput;
@@ -63,7 +63,7 @@ function isRecord(value: unknown): value is Record<string, unknown> {
  * Strings pass through. Arrays of provider content blocks are joined with
  * newlines: `text` and `thinking` blocks contribute their text, `tool_use`
  * and `tool_result` blocks become bracketed lines, and images become a
- * placeholder. Unknown blocks are JSON-encoded.
+ * placeholder or a link. Unknown blocks are JSON-encoded.
  */
 function flattenContent(value: unknown): string {
   if (typeof value === "string") return value;
@@ -89,7 +89,14 @@ function flattenContent(value: unknown): string {
             return `[tool-use ${name}] ${input}`;
           }
           if (block.type === "thinking" && typeof block.thinking === "string") return block.thinking;
-          if (block.type === "image") return "[image omitted]";
+          if (block.type === "image" || block.type === "image_url") {
+            const source = isRecord(block.source) && typeof block.source.url === "string" ? block.source.url : undefined;
+            const direct = isRecord(block.image_url) && typeof block.image_url.url === "string"
+              ? block.image_url.url
+              : undefined;
+            const url = source ?? direct;
+            return url ? `[image ${url}]` : "[image omitted]";
+          }
           if (typeof block.content === "string") return block.content;
         }
         try {
@@ -209,6 +216,24 @@ export function normalizeEntry(
         ...(meta ? { meta } : {}),
       };
     }
+    case "image":
+    case "image_ref":
+    case "image-ref": {
+      const url = readString(entry.url) ?? readString(entry.image) ?? readString(entry.path);
+      if (!url) throw new IngestError(`Image entry ${index + 1} has no url.`);
+      const detail = entry.detail === "low" || entry.detail === "high" || entry.detail === "auto"
+        ? entry.detail
+        : undefined;
+      return {
+        kind: "image",
+        url,
+        ...(readString(entry.mediaType) !== undefined ? { mediaType: readString(entry.mediaType) } : {}),
+        content,
+        ...(detail !== undefined ? { detail } : {}),
+        ...(pinned ? { pinned } : {}),
+        ...(meta ? { meta } : {}),
+      };
+    }
     case "plan":
     case "plan_step":
     case "plan-step":
@@ -290,6 +315,9 @@ export function detectFormat(text: string): "json" | "jsonl" {
  * @throws {@link IngestError} when the input cannot be parsed.
  */
 export function parseTranscriptDetailed(text: string, options: IngestOptions = {}): ParsedTranscript {
+  if (options.format === "device") {
+    throw new IngestError("Use parseDeviceStream for device streams.");
+  }
   const format = options.format && options.format !== "auto" ? options.format : detectFormat(text);
   const defaultRole = options.defaultRole ?? "user";
   const entries: IngestEntry[] = [];
@@ -297,7 +325,7 @@ export function parseTranscriptDetailed(text: string, options: IngestOptions = {
   const push = (raw: unknown, index: number) => {
     const selected = normalizeEntry(raw, index, defaultRole);
     if (!selected) return;
-    if (selected.content.trim().length === 0 && selected.kind !== "plan-step") {
+    if ((selected.content ?? "").trim().length === 0 && selected.kind !== "plan-step") {
       warnings.push(`Entry ${index + 1} has empty content and was skipped.`);
       return;
     }
