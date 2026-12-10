@@ -20,7 +20,7 @@ import { formatPromptText } from "./format.js";
 import { CONFIG_FILE_NAMES, parseConfig, type GuardConfig } from "./config.js";
 
 /** CLI version, matched to `package.json`. */
-export const CLI_VERSION = "0.2.0";
+export const CLI_VERSION = "0.3.0";
 
 /** Parsed command line options. */
 export interface CliOptions {
