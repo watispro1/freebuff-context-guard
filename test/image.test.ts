@@ -7,10 +7,12 @@ import {
   createHeuristicEstimator,
   estimateItemTokens,
   formatPromptText,
+  fromAnthropicMessages,
   fromGeminiContents,
   fromMistralMessages,
   parseTranscript,
   toAnthropicPayload,
+  toAnthropicVisionPayload,
   toGeminiPayload,
   toMistralMessages,
   toOpenAIVisionMessages,
@@ -52,11 +54,16 @@ describe("image items", () => {
     expect(report.tokens.overflow).toBeGreaterThan(0);
   });
 
-  it("does not cut an image to maxItemTokens and refuses appendText", () => {
+  it("does not cut an image to maxItemTokens and grows the caption with appendText", () => {
     const trimmed = new ContextGuard({ maxTokens: 100_000, tokenizer: estimator, maxItemTokens: 5 });
     const image = trimmed.addImage({ url: "https://example.com/a.png", content: "a long caption ".repeat(20) });
     expect(image.meta.truncated).toBeUndefined();
-    expect(() => trimmed.appendText(image.id, " more")).toThrowError(/images/);
+    const longer = trimmed.appendText(image.id, " more");
+    expect(longer?.kind).toBe("image");
+    expect(longer?.content.endsWith(" more")).toBe(true);
+    expect(longer?.tokens).toBeGreaterThan(image.tokens);
+    const plan = trimmed.addPlanStep({ content: "step" });
+    expect(() => trimmed.appendText(plan.id, "x")).toThrowError(/Plan steps/);
   });
 
   it("round-trips an image through state", () => {
@@ -113,13 +120,71 @@ describe("provider adapters for images", () => {
     });
     expect(gemini[0]).toMatchObject({ kind: "message", role: "system", content: "sys" });
     expect(gemini[1]?.content).toContain("[image a.png]");
-    expect(gemini[2]).toMatchObject({ kind: "message", role: "assistant", content: "seen" });
+    expect(gemini).toContainEqual(expect.objectContaining({ kind: "image", url: "a.png", mediaType: "image/png" }));
+    expect(gemini.find((entry) => entry.kind === "message" && entry.role === "assistant")).toMatchObject({
+      content: "seen",
+    });
 
     const big = guard();
     big.addImage({ url: "a.png" });
     expect(toMistralMessages(big.export())[0]?.content).toContain("[image a.png]");
     const mistral = fromMistralMessages({ messages: [{ role: "user", content: "hi" }] });
     expect(mistral[0]).toMatchObject({ role: "user", content: "hi" });
+  });
+
+  it("builds an Anthropic payload with image blocks and cache markers", () => {
+    const big = guard();
+    big.addMessage({ role: "system", content: "You are a coding agent.", pinned: true });
+    big.addImage({ url: "https://example.com/shot.png", content: "login screen" });
+    const payload = toAnthropicVisionPayload(big.export(), { cache: true });
+    const system = payload.system as { type: string; cache_control?: { type: string } }[];
+    expect(Array.isArray(system)).toBe(true);
+    expect(system[0]?.cache_control).toEqual({ type: "ephemeral" });
+    expect(payload.messages[0]?.content[0]).toEqual({
+      type: "image",
+      source: { type: "url", url: "https://example.com/shot.png" },
+    });
+    expect(payload.messages[0]?.content[1]).toMatchObject({ type: "text", text: "login screen" });
+    const last = payload.messages[payload.messages.length - 1];
+    expect(last?.content[last.content.length - 1]?.cache_control).toEqual({ type: "ephemeral" });
+    expect(toAnthropicVisionPayload(big.export()).system).toBe("You are a coding agent.");
+  });
+
+  it("sends a data URL as base64 to Anthropic and as inline data to Gemini", () => {
+    const big = guard();
+    big.addImage({ url: "data:image/png;base64,AAAA", mediaType: "image/png" });
+    expect(toAnthropicVisionPayload(big.export()).messages[0]?.content[0]).toEqual({
+      type: "image",
+      source: { type: "base64", media_type: "image/png", data: "AAAA" },
+    });
+    expect(toGeminiPayload(big.export()).contents[0]?.parts[0]).toEqual({
+      inlineData: { mimeType: "image/png", data: "AAAA" },
+    });
+  });
+
+  it("does not charge a data URL by its length", () => {
+    const big = guard();
+    const short = big.addImage({ url: "https://example.com/a.png" });
+    const long = big.addImage({ url: `data:image/png;base64,${"A".repeat(200_000)}` });
+    expect(long.tokens).toBeLessThan(short.tokens + 100);
+  });
+
+  it("reads Anthropic image blocks as image items", () => {
+    const entries = fromAnthropicMessages({
+      messages: [
+        {
+          role: "user",
+          content: [
+            { type: "text", text: "look" },
+            { type: "image", source: { type: "base64", media_type: "image/jpeg", data: "BBBB" } },
+          ],
+        },
+      ],
+    });
+    expect(entries.find((entry) => entry.kind === "image")).toMatchObject({
+      url: "data:image/jpeg;base64,BBBB",
+      mediaType: "image/jpeg",
+    });
   });
 });
 
