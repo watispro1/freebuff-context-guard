@@ -13,6 +13,7 @@ export interface RecencyRoleWeights {
   tool?: number;
   file?: number;
   planStep?: number;
+  image?: number;
 }
 
 /** Options for {@link createRecencyRoleStrategy}. */
@@ -35,6 +36,7 @@ export const DEFAULT_ROLE_WEIGHTS: Readonly<Required<RecencyRoleWeights>> = Obje
   tool: 0.5,
   file: 0.75,
   planStep: 0.65,
+  image: 0.7,
 });
 
 /** Role weight for one item. */
@@ -48,6 +50,8 @@ function roleWeight(item: ContextItem, weights: Required<RecencyRoleWeights>): n
       return weights.tool;
     case "plan-step":
       return weights.planStep;
+    case "image":
+      return weights.image;
   }
 }
 
