@@ -116,6 +116,37 @@ describe("bounded buffer", () => {
     expect(report.dropped.every((record) => record.reason === "replaced-by-summary")).toBe(true);
   });
 
+  it("keeps a summarized compact inside the token budget", async () => {
+    const guard = new ContextGuard({
+      maxTokens: 60,
+      tokenizer: estimator,
+      summarizer: async () => "s".repeat(100),
+    });
+    for (const content of ["alpha", "beta", "gamma", "delta"]) {
+      guard.addMessage({ role: "user", content: `${content} ${"z".repeat(100)}` });
+    }
+    const report = await guard.compactAsync();
+    expect(report.summary).toBeDefined();
+    expect(report.items.some((item) => item.meta.summary === true)).toBe(true);
+    expect(report.tokens.used).toBeLessThanOrEqual(60);
+    expect(report.tokens.overflow).toBe(0);
+  });
+
+  it("drops a summary that cannot fit and still stays under budget", async () => {
+    const guard = new ContextGuard({
+      maxTokens: 40,
+      tokenizer: estimator,
+      summarizer: async () => "s".repeat(400),
+    });
+    guard.addMessage({ role: "user", content: `a ${"y".repeat(200)}` });
+    guard.addMessage({ role: "user", content: `b ${"y".repeat(200)}` });
+    const report = await guard.compactAsync();
+    expect(report.summary).toBeUndefined();
+    expect(report.tokens.used).toBeLessThanOrEqual(40);
+    expect(report.tokens.overflow).toBe(0);
+    expect(report.warnings.join(" ")).toContain("did not fit");
+  });
+
   it("falls back to dropping when the summarizer fails", async () => {
     const guard = new ContextGuard({
       maxTokens: 40,
@@ -258,5 +289,91 @@ describe("priority and planning", () => {
     guard.addMessage({ role: "user", content: "render the page" });
     guard.addMessage({ role: "user", content: "prerendered assets" });
     expect(guard.pinMatching({ term: "render" })).toBe(1);
+  });
+});
+
+describe("token-saving helpers", () => {
+  it("replaces older excerpts of the same file", () => {
+    const guard = bigGuard();
+    guard.addFileChunk({ path: "./src/auth.ts", content: "old body" });
+    guard.addFileChunk({ path: "src/other.ts", content: "other" });
+    guard.replaceFileChunk({ path: "src/auth.ts", content: "new body" });
+
+    const files = guard.items.filter((item) => item.kind === "file");
+    expect(files.map((item) => item.content)).toEqual(["other", "new body"]);
+    expect(guard.exportWithReport().droppedByReason.manual).toBe(1);
+  });
+
+  it("cuts large file and tool content to maxItemTokens", () => {
+    const guard = bigGuard({ maxItemTokens: 20 });
+    const tool = guard.addToolResult({ tool: "shell", content: `HEAD ${"x".repeat(2000)} TAIL` });
+    expect(tool.content).toContain("HEAD");
+    expect(tool.content).toContain("TAIL");
+    expect(tool.content.length).toBeLessThan(200);
+    expect(tool.meta.truncated).toBe(true);
+    expect(tool.meta.originalTokens).toBeGreaterThan(20);
+    expect(tool.tokens).toBeLessThanOrEqual(28);
+
+    const small = guard.addToolResult({ tool: "shell", content: "ok" });
+    expect(small.meta.truncated).toBeUndefined();
+    expect(() => new ContextGuard({ maxTokens: 10, maxItemTokens: 0 })).toThrowError(/maxItemTokens/);
+  });
+
+  it("keeps dropped items for recall when offload is set", () => {
+    const guard = new ContextGuard({
+      maxTokens: 1_000_000,
+      maxItems: 1,
+      tokenizer: estimator,
+      offload: 2,
+    });
+    guard.addMessage({ role: "user", content: "a".repeat(40), id: "first" });
+    guard.addMessage({ role: "user", content: "b".repeat(40), id: "second" });
+    expect(guard.size).toBe(1);
+    expect(guard.droppedItems().map((item) => item.id)).toEqual(["first"]);
+
+    guard.setBudget({ maxItems: 10 });
+    const back = guard.recall("first");
+    expect(back?.id).toBe("first");
+    expect(back?.meta.recalled).toBe(true);
+    expect(guard.size).toBe(2);
+    expect(guard.recall("first")).toBeUndefined();
+    expect(guard.recall("missing")).toBeUndefined();
+
+    guard.clearOffload();
+    expect(guard.droppedItems()).toHaveLength(0);
+  });
+
+  it("does not score items while the buffer is under budget", () => {
+    let calls = 0;
+    const counted = {
+      name: "counted",
+      score(): number {
+        calls += 1;
+        return 0.5;
+      },
+    };
+    const guard = new ContextGuard({
+      maxTokens: 1_000_000,
+      tokenizer: estimator,
+      strategies: [counted],
+      strategy: "counted",
+    });
+    for (let i = 0; i < 200; i += 1) guard.addMessage({ role: "user", content: `item ${i}` });
+
+    expect(calls).toBe(0);
+    expect(guard.tokens).toBeGreaterThan(0);
+    expect(guard.export()).toHaveLength(200);
+
+    const before = guard.tokens;
+    guard.remove(guard.items[0]!.id);
+    expect(guard.tokens).toBeLessThan(before);
+  });
+
+  it("persists maxItemTokens in state", () => {
+    const guard = bigGuard({ maxItemTokens: 50 });
+    guard.addToolResult({ tool: "shell", content: "x".repeat(1000) });
+    const restored = ContextGuard.fromJSON(guard.serialize(), { tokenizer: estimator });
+    expect(restored.options.maxItemTokens).toBe(50);
+    expect(restored.tokens).toBe(guard.tokens);
   });
 });
