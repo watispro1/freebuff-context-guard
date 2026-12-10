@@ -66,6 +66,12 @@ export interface GuardConfig {
   offload?: number;
   /** Keep only the newest excerpt per file path. */
   replaceFiles?: boolean;
+  /** Tokens held back for the model reply. */
+  reserveOutputTokens?: number;
+  /** Drop older items with the same content. */
+  dedupe?: boolean;
+  /** Custom input price, in US dollars per million tokens. */
+  pricePerMillion?: number;
 }
 
 function isRecord(value: unknown): value is Record<string, unknown> {
@@ -145,6 +151,14 @@ function readInteger(value: unknown, key: string, source: string): number | unde
   return value;
 }
 
+function readPositiveNumber(value: unknown, key: string, source: string): number | undefined {
+  if (value === undefined) return undefined;
+  if (typeof value !== "number" || !Number.isFinite(value) || value <= 0) {
+    throw new CliConfigError(`"${key}" must be a positive number.`, source);
+  }
+  return value;
+}
+
 function readBoolean(value: unknown, key: string, source: string): boolean | undefined {
   if (value === undefined) return undefined;
   if (typeof value !== "boolean") {
@@ -177,6 +191,9 @@ const KNOWN_KEYS: ReadonlySet<string> = new Set([
   "maxItemTokens", "max-item-tokens",
   "offload",
   "replaceFiles", "replace-files",
+  "reserveOutputTokens", "reserve-output-tokens", "reserve-output", "reserve",
+  "dedupe",
+  "pricePerMillion", "price-per-million", "price",
 ]);
 
 /**
@@ -224,6 +241,17 @@ export function parseConfig(text: string, source = ".fcgrc"): GuardConfig {
   );
   const offload = readNonNegativeInteger(parsed.offload, "offload", source);
   const replaceFiles = readBoolean(parsed.replaceFiles ?? parsed["replace-files"], "replaceFiles", source);
+  const reserveOutputTokens = readNonNegativeInteger(
+    parsed.reserveOutputTokens ?? parsed["reserve-output-tokens"] ?? parsed["reserve-output"] ?? parsed.reserve,
+    "reserveOutputTokens",
+    source,
+  );
+  const dedupe = readBoolean(parsed.dedupe, "dedupe", source);
+  const pricePerMillion = readPositiveNumber(
+    parsed.pricePerMillion ?? parsed["price-per-million"] ?? parsed.price,
+    "pricePerMillion",
+    source,
+  );
 
   let model: ModelFamily | undefined;
   const modelValue = readString(parsed.model, "model", source);
@@ -266,6 +294,9 @@ export function parseConfig(text: string, source = ".fcgrc"): GuardConfig {
     ...(maxItemTokens !== undefined ? { maxItemTokens } : {}),
     ...(offload !== undefined ? { offload } : {}),
     ...(replaceFiles !== undefined ? { replaceFiles } : {}),
+    ...(reserveOutputTokens !== undefined ? { reserveOutputTokens } : {}),
+    ...(dedupe !== undefined ? { dedupe } : {}),
+    ...(pricePerMillion !== undefined ? { pricePerMillion } : {}),
     pins: readStringArray(parsed.pin ?? parsed.pins ?? parsed.paths, "pin", source),
     pinSymbols: readStringArray(parsed.pinSymbols ?? parsed["pin-symbols"] ?? parsed.symbols, "pinSymbols", source),
     terms: readStringArray(parsed.terms ?? parsed.term, "terms", source),
