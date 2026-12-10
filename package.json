@@ -67,7 +67,7 @@
     "preexample": "npm run build"
   },
   "devDependencies": {
-    "@types/node": "^22.10.2",
+    "@types/node": "^26.6.11",
     "gpt-tokenizer": "^4.1.2",
     "tsup": "^9.0.0",
     "typescript": "^5.7.2",
