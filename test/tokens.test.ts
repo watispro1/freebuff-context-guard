@@ -1,5 +1,6 @@
 import { describe, expect, it } from "vitest";
 import {
+  ContextGuard,
   MODEL_FAMILIES,
   MODEL_PROFILES,
   calibrate,
@@ -30,6 +31,14 @@ describe("token estimation", () => {
       const profile = MODEL_PROFILES[family];
       expect(count).toBeGreaterThanOrEqual(Math.floor(4000 / profile.proseCharsPerToken));
     }
+  });
+
+  it("charges a data URL image a small fixed link cost", () => {
+    const guard = new ContextGuard({ maxTokens: 1000, tokenizer: new CharEstimator() });
+    const image = guard.addImage({ url: `data:image/png;base64,${"A".repeat(100_000)}` });
+    const linked = guard.addImage({ url: "https://example.com/a.png" });
+    expect(image.tokens).toBeLessThan(400);
+    expect(image.tokens).toBeLessThanOrEqual(linked.tokens + 8);
   });
 
   it("charges full price for non-ASCII characters", () => {

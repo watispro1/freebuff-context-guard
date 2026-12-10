@@ -39,6 +39,15 @@ describe("CLI config files", () => {
     });
   });
 
+  it("parses reserve, dedupe and price keys", () => {
+    const config = parseConfig('{"tokens":100,"reserve-output":30,"dedupe":true,"price":2.5}');
+    expect(config.reserveOutputTokens).toBe(30);
+    expect(config.dedupe).toBe(true);
+    expect(config.pricePerMillion).toBe(2.5);
+    expect(() => parseConfig('{"price": -1}')).toThrowError(CliConfigError);
+    expect(() => parseConfig('{"reserve-output": -1}')).toThrowError(CliConfigError);
+  });
+
   it("keeps arrays and defaults empty", () => {
     const config = parseConfig('{"pins": ["a.ts", "b.ts"], "symbols": ["parseToken"], "term": "x", "maxTokens": 100}');
     expect(config.pins).toEqual(["a.ts", "b.ts"]);
