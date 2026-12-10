@@ -1,12 +1,19 @@
 /**
  * Token estimation.
  *
- * The built-in estimators are heuristics: they count characters, split code
- * from prose, and charge full price for non-ASCII characters. They need no
- * dependency and no model. In exchange they are approximate, so they round up.
+ * The built-in estimators are heuristics. They need no dependency and no
+ * model. In exchange they are approximate, so they lean towards over-counting.
  *
- * Inject a real tokenizer by implementing {@link TokenEstimator} and passing it
- * as `tokenizer` to the guard or to {@link createHeuristicEstimator}.
+ * - The default `lexical` algorithm splits text into runs (words, camelCase
+ *   parts, digit groups, punctuation, whitespace, scripts, CJK, emoji) and
+ *   charges each run roughly what a byte-pair tokenizer would. It is monotonic
+ *   by construction: inserting any character never lowers the count.
+ * - The older `char-ratio` algorithm divides the character count by a prose or
+ *   code ratio. It is kept for callers who tuned those ratios.
+ *
+ * For exact counts, wrap a real tokenizer with
+ * {@link createTokenizerEstimator}, or pass any {@link TokenEstimator} as
+ * `tokenizer` to the guard.
  */
 import type { ContextItem, ImageDetail, ModelFamily, TokenEstimator } from "./types.js";
 import { InvalidItemError } from "./errors.js";
@@ -21,20 +28,26 @@ export interface TokenProfile {
   readonly codeCharsPerToken: number;
   /** Extra tokens charged per message or item. */
   readonly itemOverhead: number;
+  /**
+   * Multiplier applied to the `lexical` estimate. `1` is tuned against the
+   * OpenAI `o200k_base` vocabulary; larger values model tokenizers that need
+   * more tokens for the same text. Default `1.15`.
+   */
+  readonly lexicalScale?: number;
 }
 
 /** Built-in profiles. Lower characters-per-token means more tokens, so these
  * values intentionally sit below measured averages: the estimate is
  * conservative instead of optimistic. */
 export const MODEL_PROFILES: Readonly<Record<ModelFamily, TokenProfile>> = Object.freeze({
-  gpt: { label: "OpenAI GPT family", proseCharsPerToken: 4.5, codeCharsPerToken: 3.6, itemOverhead: 4 },
-  claude: { label: "Anthropic Claude family", proseCharsPerToken: 4.2, codeCharsPerToken: 3.4, itemOverhead: 4 },
-  deepseek: { label: "DeepSeek family", proseCharsPerToken: 4.3, codeCharsPerToken: 3.45, itemOverhead: 4 },
-  llama: { label: "Meta Llama family", proseCharsPerToken: 4.0, codeCharsPerToken: 3.2, itemOverhead: 4 },
-  gemini: { label: "Google Gemini family", proseCharsPerToken: 4.1, codeCharsPerToken: 3.4, itemOverhead: 4 },
-  mistral: { label: "Mistral family", proseCharsPerToken: 4.3, codeCharsPerToken: 3.5, itemOverhead: 4 },
-  qwen: { label: "Alibaba Qwen family", proseCharsPerToken: 4.2, codeCharsPerToken: 3.4, itemOverhead: 4 },
-  generic: { label: "Generic / mixed", proseCharsPerToken: 4.4, codeCharsPerToken: 3.5, itemOverhead: 4 },
+  gpt: { label: "OpenAI GPT family", proseCharsPerToken: 4.5, codeCharsPerToken: 3.6, itemOverhead: 4, lexicalScale: 1 },
+  claude: { label: "Anthropic Claude family", proseCharsPerToken: 4.2, codeCharsPerToken: 3.4, itemOverhead: 4, lexicalScale: 1.2 },
+  deepseek: { label: "DeepSeek family", proseCharsPerToken: 4.3, codeCharsPerToken: 3.45, itemOverhead: 4, lexicalScale: 1.1 },
+  llama: { label: "Meta Llama family", proseCharsPerToken: 4.0, codeCharsPerToken: 3.2, itemOverhead: 4, lexicalScale: 1.1 },
+  gemini: { label: "Google Gemini family", proseCharsPerToken: 4.1, codeCharsPerToken: 3.4, itemOverhead: 4, lexicalScale: 1.1 },
+  mistral: { label: "Mistral family", proseCharsPerToken: 4.3, codeCharsPerToken: 3.5, itemOverhead: 4, lexicalScale: 1.15 },
+  qwen: { label: "Alibaba Qwen family", proseCharsPerToken: 4.2, codeCharsPerToken: 3.4, itemOverhead: 4, lexicalScale: 1.1 },
+  generic: { label: "Generic / mixed", proseCharsPerToken: 4.4, codeCharsPerToken: 3.5, itemOverhead: 4, lexicalScale: 1.2 },
 });
 
 /** Every model family that has a built-in profile. */
@@ -61,6 +74,14 @@ export interface HeuristicEstimatorOptions {
   itemOverhead?: number;
   /** Optional custom name for the estimator. */
   name?: string;
+  /**
+   * Counting algorithm. Default `lexical`, unless `proseCharsPerToken` or
+   * `codeCharsPerToken` is given, in which case `char-ratio` is used so that
+   * tuned ratios keep their meaning.
+   */
+  algorithm?: "lexical" | "char-ratio";
+  /** Override the `lexical` multiplier of the profile. */
+  lexicalScale?: number;
 }
 
 /**
@@ -104,14 +125,187 @@ export function heuristicCount(text: string, profile: TokenProfile): number {
   for (let i = 0; i < text.length; i += 1) {
     const code = text.charCodeAt(i);
     if (code < 128) ascii += 1;
-    else if (code >= 0xd800 && code <= 0xdbff) {
-      // Surrogate pair: one wide character, skip the low surrogate.
+    else if (code >= 0xd800 && code <= 0xdbff && isLowSurrogate(text.charCodeAt(i + 1))) {
+      // Surrogate pair: one wide character, skip the low surrogate. A lone
+      // high surrogate is counted on its own and never swallows the next
+      // character.
       wide += 1;
       i += 1;
     } else wide += 1;
   }
   const estimate = Math.ceil(ascii / ratio) + wide;
   return Math.max(1, estimate);
+}
+
+function isLowSurrogate(code: number): boolean {
+  return code >= 0xdc00 && code <= 0xdfff;
+}
+
+/** Tuning constants of the `lexical` algorithm, fitted with `npm run calibrate`. */
+export const LEXICAL_TUNING = Object.freeze({
+  /** Letters per token inside one word or camelCase part. */
+  lettersPerToken: 9,
+  /** Weight of an accented Latin letter compared with an ASCII letter. */
+  accentedLetterWeight: 3,
+  /** Digits per token (byte-pair vocabularies group 1 to 3 digits). */
+  digitsPerToken: 2,
+  /** Punctuation characters per token inside one punctuation run. */
+  punctuationPerToken: 4,
+  /** Extra spaces per token inside one whitespace run (indentation). */
+  spacesPerToken: 8,
+  /** Cost of a whitespace run that contains a line break. */
+  lineBreakCost: 1,
+  /** Letters per token for alphabetic scripts other than Latin (Cyrillic, Greek, Arabic, Hebrew, Indic, Thai). */
+  scriptLettersPerToken: 2,
+  /** Tokens per CJK ideograph, kana or Hangul syllable. */
+  cjkTokensPerChar: 1,
+  /** Tokens per emoji or other astral-plane symbol. */
+  emojiTokens: 2,
+});
+
+type LexClass = "letter" | "accented" | "digit" | "space" | "newline" | "punct" | "script" | "cjk" | "emoji" | "other";
+
+function lexClass(cp: number): LexClass {
+  if (cp < 128) {
+    if ((cp >= 65 && cp <= 90) || (cp >= 97 && cp <= 122)) return "letter";
+    if (cp >= 48 && cp <= 57) return "digit";
+    if (cp === 32 || cp === 9) return "space";
+    if (cp === 10 || cp === 13) return "newline";
+    return "punct";
+  }
+  if (cp >= 0xc0 && cp <= 0x24f && cp !== 0xd7 && cp !== 0xf7) return "accented";
+  if (
+    (cp >= 0x370 && cp <= 0x52f) // Greek, Cyrillic
+    || (cp >= 0x530 && cp <= 0x6ff) // Armenian, Hebrew, Arabic
+    || (cp >= 0x900 && cp <= 0xe7f) // Indic scripts, Thai
+    || (cp >= 0x10a0 && cp <= 0x10ff) // Georgian
+  ) return "script";
+  if (
+    (cp >= 0x3000 && cp <= 0x30ff) // CJK punctuation, kana
+    || (cp >= 0x3400 && cp <= 0x4dbf)
+    || (cp >= 0x4e00 && cp <= 0x9fff)
+    || (cp >= 0xac00 && cp <= 0xd7af) // Hangul
+    || (cp >= 0xf900 && cp <= 0xfaff)
+    || (cp >= 0xff00 && cp <= 0xffef) // full-width forms
+    || (cp >= 0x20000 && cp <= 0x3ffff)
+  ) return "cjk";
+  if (cp > 0xffff) return "emoji";
+  return "other";
+}
+
+/**
+ * Count tokens with the `lexical` algorithm, before the family multiplier.
+ *
+ * Every run of one character class is charged on its own: a word costs
+ * `ceil(letters / 9)` per camelCase part, a digit run `ceil(digits / 2)`, a
+ * punctuation run `ceil(chars / 4)`, a whitespace run `1` per line break run
+ * plus `ceil((spaces - 1) / 8)`, CJK and other symbols a fixed price per
+ * character. Single spaces are free because byte-pair vocabularies glue them
+ * to the next word.
+ *
+ * Every run cost is non-decreasing in its length and sub-additive, so
+ * inserting a character anywhere never lowers the total. Lone surrogates are
+ * counted as one token each.
+ *
+ * @param text - Text to measure.
+ * @param scale - Multiplier applied before rounding up. Default `1`.
+ */
+export function lexicalCount(text: string, scale = 1): number {
+  if (text.length === 0) return 0;
+  const t = LEXICAL_TUNING;
+  let total = 0;
+  let run: "word" | "digit" | "punct" | "script" | "ws" | undefined;
+  let length = 0;
+  let spaces = 0;
+  let breaks = 0;
+  let prevLower = false;
+
+  const flush = (): void => {
+    switch (run) {
+      case "word":
+        total += Math.ceil(length / t.lettersPerToken);
+        break;
+      case "digit":
+        total += Math.ceil(length / t.digitsPerToken);
+        break;
+      case "punct":
+        total += Math.ceil(length / t.punctuationPerToken);
+        break;
+      case "script":
+        total += Math.ceil(length / t.scriptLettersPerToken);
+        break;
+      case "ws":
+        total += (breaks > 0 ? t.lineBreakCost : 0) + Math.ceil(Math.max(0, spaces - 1) / t.spacesPerToken);
+        break;
+      default:
+        break;
+    }
+    run = undefined;
+    length = 0;
+    spaces = 0;
+    breaks = 0;
+  };
+
+  for (let i = 0; i < text.length; i += 1) {
+    let cp = text.charCodeAt(i);
+    if (cp >= 0xd800 && cp <= 0xdbff && isLowSurrogate(text.charCodeAt(i + 1))) {
+      cp = (cp - 0xd800) * 0x400 + (text.charCodeAt(i + 1) - 0xdc00) + 0x10000;
+      i += 1;
+    }
+    const kind = lexClass(cp);
+    switch (kind) {
+      case "letter":
+      case "accented": {
+        const upper = cp >= 65 && cp <= 90;
+        if (run === "word" && prevLower && upper) {
+          // camelCase boundary: a new sub-word starts here.
+          total += Math.ceil(length / t.lettersPerToken);
+          length = 0;
+        } else if (run !== "word") {
+          flush();
+          run = "word";
+        }
+        length += kind === "accented" ? t.accentedLetterWeight : 1;
+        prevLower = !upper;
+        continue;
+      }
+      case "digit":
+      case "punct":
+      case "script": {
+        const next = kind;
+        if (run !== next) {
+          flush();
+          run = next;
+        }
+        length += 1;
+        break;
+      }
+      case "space":
+      case "newline":
+        if (run !== "ws") {
+          flush();
+          run = "ws";
+        }
+        if (kind === "newline") breaks += 1;
+        else spaces += 1;
+        break;
+      case "cjk":
+        flush();
+        total += t.cjkTokensPerChar;
+        break;
+      case "emoji":
+        flush();
+        total += t.emojiTokens;
+        break;
+      default:
+        flush();
+        total += 1;
+        break;
+    }
+    prevLower = false;
+  }
+  flush();
+  return Math.max(1, Math.ceil(total * scale));
 }
 
 /**
@@ -132,11 +326,133 @@ export function createHeuristicEstimator(options: HeuristicEstimatorOptions = {}
   if (!(profile.proseCharsPerToken > 0) || !(profile.codeCharsPerToken > 0)) {
     throw new InvalidItemError("Token ratios must be positive numbers.");
   }
+  const tunedRatios = options.proseCharsPerToken !== undefined || options.codeCharsPerToken !== undefined;
+  const algorithm = options.algorithm ?? (tunedRatios ? "char-ratio" : "lexical");
+  if (algorithm !== "lexical" && algorithm !== "char-ratio") {
+    throw new InvalidItemError(`Unknown token algorithm "${String(algorithm)}". Use lexical or char-ratio.`);
+  }
+  const scale = options.lexicalScale ?? base.lexicalScale ?? 1.15;
+  if (!(scale > 0) || !Number.isFinite(scale)) {
+    throw new InvalidItemError("lexicalScale must be a positive finite number.");
+  }
   return {
-    name: options.name ?? `heuristic:${family}`,
+    name: options.name ?? (algorithm === "lexical" ? `heuristic:${family}` : `heuristic:${family}:char-ratio`),
     count(text: string): number {
       if (typeof text !== "string") throw new InvalidItemError("Text to count must be a string.");
-      return heuristicCount(text, profile);
+      return algorithm === "lexical" ? lexicalCount(text, scale) : heuristicCount(text, profile);
+    },
+  };
+}
+
+/** Options for {@link createTokenizerEstimator}. */
+export interface TokenizerEstimatorOptions {
+  /** Estimator name reported in exports, for example `tiktoken:o200k`. */
+  name: string;
+  /** Return the token count of a text. Provide `count` or `encode`. */
+  count?: (text: string) => number;
+  /** Return the tokens of a text; only the length is used. */
+  encode?: (text: string) => ArrayLike<unknown>;
+  /**
+   * Cache this many distinct texts (least recently used first out).
+   * Default `512`; `0` disables the cache.
+   */
+  cacheSize?: number;
+  /**
+   * Estimator used when the tokenizer throws or returns a value that is not a
+   * non-negative finite number. Default: the `generic` heuristic.
+   */
+  fallback?: TokenEstimator;
+  /** Called once per failure with the error, for logging. */
+  onError?: (error: unknown, text: string) => void;
+}
+
+/** Estimator returned by {@link createTokenizerEstimator}, with cache counters. */
+export interface TokenizerEstimator extends TokenEstimator {
+  /** Cache and fallback counters, for diagnostics. */
+  stats(): { readonly hits: number; readonly misses: number; readonly fallbacks: number; readonly cached: number };
+  /** Forget every cached count. */
+  clearCache(): void;
+}
+
+/**
+ * Wrap an exact tokenizer (tiktoken, `gpt-tokenizer`, a provider's counter)
+ * as a {@link TokenEstimator}.
+ *
+ * The wrapper caches counts, so a guard that recounts after `setTokenizer()`
+ * or a restore does not tokenize the same text twice, and it never throws on
+ * a tokenizer failure: it falls back to a heuristic and reports through
+ * `onError`.
+ *
+ * ```ts
+ * import { encode } from "gpt-tokenizer";
+ * const tokenizer = createTokenizerEstimator({ name: "o200k", encode });
+ * const guard = new ContextGuard({ maxTokens: 8000, tokenizer });
+ * ```
+ *
+ * @param options - The tokenizer function and cache options.
+ * @throws {@link InvalidItemError} when neither `count` nor `encode` is given.
+ */
+export function createTokenizerEstimator(options: TokenizerEstimatorOptions): TokenizerEstimator {
+  if (!options || typeof options !== "object") throw new InvalidItemError("Tokenizer options must be an object.");
+  const { count, encode } = options;
+  if (typeof count !== "function" && typeof encode !== "function") {
+    throw new InvalidItemError("createTokenizerEstimator needs a count(text) or encode(text) function.");
+  }
+  if (typeof options.name !== "string" || options.name.trim().length === 0) {
+    throw new InvalidItemError("createTokenizerEstimator needs a non-empty name.");
+  }
+  const cacheSize = options.cacheSize ?? 512;
+  if (!Number.isInteger(cacheSize) || cacheSize < 0) {
+    throw new InvalidItemError("cacheSize must be a non-negative integer.");
+  }
+  const fallback = options.fallback ?? createHeuristicEstimator({ model: "generic" });
+  const cache = new Map<string, number>();
+  let hits = 0;
+  let misses = 0;
+  let fallbacks = 0;
+
+  const measure = (text: string): number => {
+    try {
+      const value = typeof count === "function" ? count(text) : (encode as (t: string) => ArrayLike<unknown>)(text).length;
+      if (typeof value === "number" && Number.isFinite(value) && value >= 0) return Math.ceil(value);
+      throw new InvalidItemError(`Tokenizer returned ${String(value)}.`);
+    } catch (error) {
+      fallbacks += 1;
+      options.onError?.(error, text);
+      return fallback.count(text);
+    }
+  };
+
+  return {
+    name: options.name,
+    count(text: string): number {
+      if (typeof text !== "string") throw new InvalidItemError("Text to count must be a string.");
+      if (text.length === 0) return 0;
+      if (cacheSize === 0) {
+        misses += 1;
+        return measure(text);
+      }
+      const cached = cache.get(text);
+      if (cached !== undefined) {
+        hits += 1;
+        cache.delete(text);
+        cache.set(text, cached);
+        return cached;
+      }
+      misses += 1;
+      const value = measure(text);
+      cache.set(text, value);
+      if (cache.size > cacheSize) {
+        const oldest = cache.keys().next();
+        if (!oldest.done) cache.delete(oldest.value);
+      }
+      return value;
+    },
+    stats() {
+      return { hits, misses, fallbacks, cached: cache.size };
+    },
+    clearCache() {
+      cache.clear();
     },
   };
 }
