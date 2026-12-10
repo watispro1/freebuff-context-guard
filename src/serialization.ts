@@ -17,8 +17,7 @@ import type {
   SummaryRecord,
 } from "./types.js";
 import { StateMigrationError, StateParseError } from "./errors.js";
-import { MODEL_FAMILIES } from "./tokens.js";
-import { createHeuristicEstimator } from "./tokens.js";
+import { MODEL_FAMILIES, createHeuristicEstimator } from "./tokens.js";
 
 /** Current state schema version. */
 export const STATE_VERSION = 1;
@@ -41,6 +40,8 @@ export interface SerializedGuardOptions {
   weights: Record<string, number>;
   /** Strategy options. */
   strategyOptions: Record<string, unknown>;
+  /** Content token limit for file excerpts and tool results, when set. */
+  maxItemTokens?: number;
 }
 
 /** Persisted guard state, schema version 1. */
@@ -225,11 +226,8 @@ function normalizeOptions(raw: Record<string, unknown>): SerializedGuardOptions 
     ? (options.model as ModelFamily)
     : "generic";
   const maxItemsRaw = options.maxItems ?? raw.maxItems;
-  const maxItems = typeof maxItemsRaw === "number" && Number.isFinite(maxItemsRaw)
-    ? maxItemsRaw
-    : maxItemsRaw === null || maxItemsRaw === undefined
-      ? null
-      : null;
+  const maxItems = asNumber(maxItemsRaw) ?? null;
+  const maxItemTokens = asNumber(options.maxItemTokens);
   return {
     maxTokens,
     maxItems,
@@ -243,6 +241,7 @@ function normalizeOptions(raw: Record<string, unknown>): SerializedGuardOptions 
       : isRecord(options.strategyConfig)
         ? options.strategyConfig
         : {},
+    ...(maxItemTokens !== undefined && maxItemTokens > 0 ? { maxItemTokens } : {}),
   };
 }
 
@@ -351,6 +350,7 @@ export function stateToGuardOptions(
     importance: state.options.importance,
     weights: state.options.weights,
     strategyOptions: state.options.strategyOptions,
+    ...(state.options.maxItemTokens !== undefined ? { maxItemTokens: state.options.maxItemTokens } : {}),
     ...overrides,
   };
 }
