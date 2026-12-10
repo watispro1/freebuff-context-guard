@@ -627,12 +627,17 @@ See [CHANGELOG.md](CHANGELOG.md) for the full list.
 ## Development
 
 ```bash
-npm install
+npm install         # supported install for a clone or a contribution
 npm run typecheck   # tsc --noEmit
 npm test            # build, then vitest
 npm run verify      # typecheck, build, tests
 npm run calibrate   # compare heuristics with gpt-tokenizer
 ```
+
+`npm install` is the supported install for a clone or a contribution. No
+lockfile is committed, so use `npm install`, not `npm ci`. CI runs `npm install`
+and `npm run verify` on every push to `main` (`.github/workflows/ci.yml`,
+Node 20).
 
 86 tests. Node.js 20 or newer. Keep the package free of runtime dependencies.
 
