@@ -34,6 +34,20 @@ export interface DeviceEvent {
   readonly intent?: DeviceIntent;
 }
 
+/** Options for {@link deviceEventsToInputs} and {@link parseDeviceStream}. */
+export interface DeviceStreamOptions {
+  /**
+   * Sort events by their `at` timestamp first. The sort is stable, so events
+   * with the same or no timestamp keep their arrival order. Default `false`.
+   */
+  sortByTime?: boolean;
+  /**
+   * Skip an event that repeats the previous text and intent, for example a
+   * stuck button that sends the same command twice. Default `false`.
+   */
+  dropRepeats?: boolean;
+}
+
 /** Result of {@link parseDeviceStream} and {@link deviceEventsToInputs}. */
 export interface DeviceStream {
   /** Entries ready for `guard.add()`. */
@@ -83,15 +97,29 @@ function toInput(event: DeviceEvent): AddItemInput | undefined {
  * @param events - Event objects in arrival order.
  * @returns Entries plus a warning for each event that was skipped.
  */
-export function deviceEventsToInputs(events: readonly DeviceEvent[]): DeviceStream {
+export function deviceEventsToInputs(
+  events: readonly DeviceEvent[],
+  options: DeviceStreamOptions = {},
+): DeviceStream {
+  const ordered = options.sortByTime === true
+    ? [...events].sort((a, b) => (a.at ?? 0) - (b.at ?? 0))
+    : [...events];
   const entries: AddItemInput[] = [];
   const warnings: string[] = [];
-  events.forEach((event, index) => {
+  let previous: string | undefined;
+  ordered.forEach((event, index) => {
     const input = toInput(event);
     if (!input) {
       warnings.push(`Event ${index + 1} has empty text and was skipped.`);
       return;
     }
+    const intent = typeof input.meta === "object" && input.meta !== null ? input.meta.intent : undefined;
+    const signature = `${String(intent)}|${event.text.trim()}`;
+    if (options.dropRepeats === true && signature === previous) {
+      warnings.push(`Event ${index + 1} repeats the previous event and was skipped.`);
+      return;
+    }
+    previous = signature;
     entries.push(input);
   });
   return { entries, warnings };
@@ -111,7 +139,7 @@ export function deviceEventsToInputs(events: readonly DeviceEvent[]): DeviceStre
  * @param text - Raw stream text.
  * @throws {@link IngestError} for invalid JSON or JSONL.
  */
-export function parseDeviceStream(text: string): DeviceStream {
+export function parseDeviceStream(text: string, options: DeviceStreamOptions = {}): DeviceStream {
   const trimmed = text.trim();
   if (trimmed.length === 0) {
     return { entries: [], warnings: ["Device stream is empty."] };
@@ -145,8 +173,8 @@ export function parseDeviceStream(text: string): DeviceStream {
     }
   }
 
-  const entries: AddItemInput[] = [];
   const warnings: string[] = [];
+  const events: DeviceEvent[] = [];
   rawEvents.forEach((raw, index) => {
     if (!isRecord(raw)) {
       warnings.push(`Event ${index + 1} is not an object and was skipped.`);
@@ -157,17 +185,13 @@ export function parseDeviceStream(text: string): DeviceStream {
       return;
     }
     const intent = readIntent(raw.intent);
-    const input = toInput({
+    events.push({
       text: raw.text,
       ...(typeof raw.at === "number" && Number.isFinite(raw.at) ? { at: raw.at } : {}),
       ...(typeof raw.source === "string" && raw.source.length > 0 ? { source: raw.source } : {}),
       ...(intent !== undefined ? { intent } : {}),
     });
-    if (!input) {
-      warnings.push(`Event ${index + 1} has empty text and was skipped.`);
-      return;
-    }
-    entries.push(input);
   });
-  return { entries, warnings };
+  const stream = deviceEventsToInputs(events, options);
+  return { entries: stream.entries, warnings: [...warnings, ...stream.warnings] };
 }
