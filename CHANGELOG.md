@@ -4,6 +4,75 @@ All notable changes to this project are documented here. The format follows
 [Keep a Changelog](https://keepachangelog.com/en/1.1.0/), and this project uses
 [Semantic Versioning](https://semver.org/spec/v2.0.0.html).
 
+## [0.5.0] - 2026-12-10
+
+Additive release. Every 0.4.0 call keeps working. The new report fields are
+optional, and reader adapters now return image items, which adds entries.
+
+### Added
+
+- **Claude vision and prompt caching.** `toAnthropicVisionPayload()` sends an
+  `image` item as a real image block: a `url` source for a link, a `base64`
+  source for a `data:` URL. `{ cache: true }` adds an `ephemeral` cache marker
+  to the last system block and to the last message block, so a stable prefix can
+  be reused at a lower price. `toAnthropicPayload()` keeps its text-only shape.
+- **Image round trips.** `fromOpenAIMessages`, `fromAnthropicMessages`,
+  `fromGeminiContents`, `fromMistralMessages` and the transcript parser turn an
+  image block into a real `image` item. OpenAI `image_url`, Anthropic `url` and
+  `base64` sources, and Gemini `inlineData` and `fileData` are understood. A
+  base64 payload becomes a `data:` URL.
+- **Gemini inline images.** A `data:` URL becomes an `inlineData` part instead
+  of a `fileData` part, so a screenshot needs no Files API upload first.
+- **Reply reserve.** `reserveOutputTokens` trims to
+  `maxTokens - reserveOutputTokens`. `TokenAccounting` gained `window` and
+  `reserve`; `budget` stays the enforced input budget.
+- **Dedupe.** `dedupe: true` drops an older item with the same kind, label and
+  content hash before an add. `replaceByKey(input, key?)` does the same on
+  demand, and `meta.dedupeKey` overrides the computed key.
+- **Cost estimates.** New `pricing` module: `DEFAULT_PRICE_TABLE`,
+  `pricePerMillion`, `tokenCost`, `estimateCost` and `costFromAccounting`.
+  `ExportReport` and `BudgetPlan` carry an optional `cost` with `inputUsd` and
+  `savedUsd`. Override the table with `pricing` or `setPricing()`.
+- **MCP server.** `freebuff-context-guard/mcp` exports `handleMcpRequest()` and
+  `runMcpServer()` and installs the `fcg-mcp` binary. Two tools, `guard_trim`
+  and `guard_plan`, over newline-delimited JSON-RPC on stdio. No dependency.
+- **`fcg plan` and `fcg diff`.** `plan` prints the keep/drop table from
+  `explainBudget()`. `diff` compares two traces under the same settings. Both
+  accept `--json`.
+- **`fcg` flags `--reserve-output`, `--dedupe` and `--price`,** plus
+  `reserveOutputTokens`, `dedupe` and `pricePerMillion` in a config file.
+- **Retention replay.** New `quality` module: `measureRetention()` and
+  `compareBudgets()`. `npm run replay` prints a coverage table for
+  `examples/trace.jsonl`. It measures term, path and symbol coverage, not task
+  success.
+- **Portability job.** CI now runs `scripts/deno-smoke.mjs` on Deno, and a test
+  rejects a Node built-in import in any library module.
+- **Device stream options.** `sortByTime` orders events by `at`, and
+  `dropRepeats` skips a repeat of the previous text and intent. The CLI sorts
+  device events by time for `--format device`.
+
+### Changed
+
+- `appendText()` now grows an image caption. It still rejects a plan step.
+- A `data:` URL image costs a fixed `DATA_URL_LINK_TOKENS` (8) for its link, not
+  one token per base64 character. This also applies to restored state.
+- The CLI and `package.json` report 0.5.0.
+- 50 new tests (168 total), covering vision payloads, image round trips, the
+  output reserve, dedupe, pricing, the MCP server, `plan` and `diff`, retention
+  and device options.
+
+### Compatibility
+
+- `TokenAccounting.window` and `TokenAccounting.reserve` are optional, and
+  `ExportReport.cost` and `BudgetPlan.cost` are optional. Code that builds a
+  report by hand keeps compiling.
+- Reader adapters can return more entries than before when a message holds an
+  image block. Count entries, do not assume one per message.
+- No existing field changed meaning. With no reserve, `tokens.budget` equals
+  `maxTokens` as before.
+- No runtime dependency was added. The main entry still imports no Node
+  built-in; only `cli` and `mcp` do.
+
 ## [0.4.0] - 2026-12-10
 
 Additive release. Every 0.3.0 call keeps working, and 0.3.0 state files load
