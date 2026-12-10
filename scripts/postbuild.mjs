@@ -4,7 +4,7 @@
  */
 import { chmodSync, readFileSync, writeFileSync, existsSync } from "node:fs";
 
-const files = ["dist/cli.js", "dist/cli.cjs"];
+const files = ["dist/cli.js", "dist/cli.cjs", "dist/mcp.js", "dist/mcp.cjs"];
 for (const file of files) {
   if (!existsSync(file)) continue;
   const source = readFileSync(file, "utf8");

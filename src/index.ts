@@ -20,4 +20,6 @@ export * from "./serialization.js";
 export * from "./ingest.js";
 export * from "./format.js";
 export * from "./device.js";
+export * from "./pricing.js";
+export * from "./quality.js";
 export * from "./config.js";
