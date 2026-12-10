@@ -8,9 +8,12 @@ export default defineConfig({
   format: ["esm", "cjs"],
   dts: true,
   clean: true,
-  sourcemap: true,
+  // No source maps in the package: they doubled its size and point at sources
+  // that are not shipped.
+  sourcemap: false,
   target: "node20",
   splitting: false,
+  shims: true,
   treeshake: true,
   outExtension: ({ format }) => ({ js: format === "cjs" ? ".cjs" : ".js" }),
 });

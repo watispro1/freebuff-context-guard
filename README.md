@@ -6,11 +6,21 @@ An LLM has a fixed context window. An agent keeps producing messages, file
 excerpts, tool results and plan steps. At some point the context is too large
 and something must go. This package does that job:
 
-- holds typed context items,
-- enforces a hard token budget and an item limit,
-- drops the least useful items first, or replaces them with a summary,
-- never drops pinned items,
-- explains exactly what was kept, what was dropped and why.
+- holds typed context items (messages, file excerpts, tool results, plan steps,
+  images),
+- enforces a hard token budget, an item limit and optional per-kind
+  sub-budgets,
+- drops the least useful items first by priority, recency, relevance and TTL,
+  with composable weights, or replaces them with a summary (with a timeout and
+  a local fallback),
+- never drops pinned items or, if you ask, system messages,
+- merges duplicates and near duplicates,
+- explains exactly what was kept, what was dropped and why (`explain()`,
+  eviction events and history, `stats()`),
+- estimates tokens without a model, or uses your exact tokenizer through a
+  cached hook,
+- snapshots and restores its state as versioned JSON,
+- ships an `fcg` CLI with `inspect` and `doctor` commands.
 
 Zero runtime dependencies. ESM and CJS. TypeScript types included. Node.js 20+
 and Deno. MIT licensed, Copyright (c) 2026 Alteric Turner.
@@ -117,9 +127,28 @@ cat trace.json | fcg --strategy composite --json --pretty
 
 # Pin the file under test, give the pins a priority, explain the accounting
 fcg trace.jsonl --tokens 2000 --pin src/auth.ts --pin-priority 5 --explain
+
+# Merge duplicates and keep tool output under 1500 tokens
+fcg trace.jsonl --dedupe --kind-budget tool-result=1500
+
+# Show what a trim would keep and drop, and why, without trimming
+fcg inspect --tokens 2000 trace.jsonl
+
+# Check Node.js, the config file and the token estimator
+fcg doctor
 ```
 
-Run `fcg --help` for the same list.
+### Commands
+
+| Command | What it does |
+| --- | --- |
+| `fcg [trim] [options] [file]` | Trim a transcript to the budget. The default. Prints prompt text, or the full report with `--json`. |
+| `fcg inspect [options] [file]` | One line per item: keep or drop, the reason, tokens, priority and score, then the stats. Nothing is trimmed. `--json` prints `{ stats, plan, explain }`. |
+| `fcg doctor [--json]` | Checks the Node.js version, finds and validates the config file, self-tests the estimator, and checks `--strategy` if given. Exits `1` when a check fails. |
+| `fcg help [command]` | Help for one command. `fcg <command> --help` works too. |
+
+A file literally named `inspect`, `doctor`, `trim` or `help` needs `./`,
+`--input` or `--`. Run `fcg --help` for the full flag list.
 
 ### Flags
 
@@ -133,6 +162,10 @@ Run `fcg --help` for the same list.
 | `--max-item-tokens <n>` | Cut one file excerpt or tool result to n content tokens | none |
 | `--offload <n>` | Keep the last n dropped items for recall | `0` |
 | `--replace-files` | Keep only the newest excerpt per file path | off |
+| `--dedupe` | Merge exact and near-duplicate items | off |
+| `--kind-budget <kind=n>` | Token sub-budget for one kind, for example `tool-result=1500`. Repeatable. | none |
+| `--protect-system` | Never evict system messages | off |
+| `--strict` | Exit `3` when pinned or protected items exceed the budget | off |
 | `--pin <path>` | Pin file items that match a path. Repeatable. | none |
 | `--pin-symbol <name>` | Pin items that contain a symbol. Repeatable. | none |
 | `--term <word>` | Pin items that contain a term. Repeatable. | none |
@@ -140,7 +173,7 @@ Run `fcg --help` for the same list.
 | `--goal <text>` | Goal string for semantic scoring | none |
 | `--model <family>` | `gpt`, `claude`, `deepseek`, `llama`, `gemini`, `mistral`, `qwen`, `generic` | `generic` |
 | `-o, --out <fmt>` | `text` or `json` | `text` |
-| `--json` | Same as `--out json` | off |
+| `--json` | Same as `--out json`. Errors are printed as `{"error":{"code","message"}}` on stderr. | off |
 | `--pretty` | Indent JSON output | off |
 | `--explain` | Print token accounting to stderr | off |
 | `--save <file>` | Save state JSON after export | none |
@@ -151,6 +184,10 @@ Run `fcg --help` for the same list.
 | `-v, --version` | Print the version | |
 
 `--` ends flag parsing. After it, every argument is treated as the input file.
+Every flag that takes a value also accepts `--flag=value`. Input is read from
+stdin when no file is given and stdin is not a terminal; `-` forces stdin.
+Config keys mirror the flags: `dedupe`, `protectSystem`, `kindBudgets`
+(`{ "tool-result": 1500 }`) and `strict` are accepted next to the 0.4 keys.
 
 ### Config file
 
@@ -227,7 +264,7 @@ The `--json` output is the full `ExportReport` plus `"format": "json"`:
   "strategy": "composite",
   "model": "gpt",
   "goal": "fix the auth test",
-  "droppedByReason": { "token-budget": 1, "item-limit": 0, "manual": 0, "replaced-by-summary": 0 },
+  "droppedByReason": { "token-budget": 1, "item-limit": 0, "kind-budget": 0, "expired": 0, "duplicate": 0, "manual": 0, "replaced-by-summary": 0 },
   "warnings": []
 }
 ```
@@ -237,8 +274,9 @@ The `--json` output is the full `ExportReport` plus `"format": "json"`:
 | Code | Meaning |
 | --- | --- |
 | `0` | success |
-| `1` | runtime error: unreadable file, bad state file |
-| `2` | usage error, invalid config, or invalid transcript |
+| `1` | runtime error: unreadable file, bad state file, failed `doctor` check |
+| `2` | usage error, invalid config, invalid transcript, unknown strategy or invalid budget |
+| `3` | `--strict` and pinned or protected items exceed the budget |
 
 ---
 
@@ -263,13 +301,25 @@ the created item and rejects malformed data with a typed error.
 
 ### Budget rules
 
-1. Pinned items are always exported, in insertion order.
-2. The remaining items are ranked worst-first: lower `priority`, then lower
+1. Pinned items (and system messages with `protectSystem`) are always
+   exported, in insertion order.
+2. Expired items (`ttlMs` / `expiresAt`) go first, reason `expired`.
+3. Each kind above its `kindBudgets` entry drops its own worst items, reason
+   `kind-budget`.
+4. An item larger than the room left beside the protected items can never
+   fit. It goes on its own, so one huge tool output cannot flush the whole
+   buffer. Its record says how many tokens it needed.
+5. The remaining items are ranked worst-first: lower `priority`, then lower
    strategy score, then older `seq`, then `id`. The order is deterministic.
-3. Items are removed from the worst end until the token budget and the item
+   Items are removed from the worst end until the token budget and the item
    limit are both met.
-4. If pinned items alone exceed the budget, they stay and the report shows
+6. Backfill: items dropped in step 5 come back, best first, when they fit in
+   the room a larger drop left.
+7. If protected items alone exceed the budget, they stay and the report shows
    `tokens.overflow`.
+
+`planTrim()` is the same planner as a pure function, for tests and custom
+buffers.
 
 The guard never throws while evicting. Every drop is a record.
 
@@ -388,6 +438,111 @@ token budget, 1 was removed by hand".
 
 ---
 
+## Agent-framework features
+
+### TTL
+
+```ts
+const guard = new ContextGuard({ maxTokens: 4000, clock: () => Date.now() });
+guard.addToolResult({ tool: "ci-status", content: "3 jobs running", ttlMs: 60_000 });
+guard.addMessage({ role: "user", content: "deadline today", expiresAt: Date.parse("2026-12-31") });
+```
+
+An item past its expiry is dropped on the next trim (`export()`, `compact()`,
+add-time pruning) with reason `expired`. Pinned and protected items never
+expire. `clock` is injectable for tests; it defaults to `Date.now`. The `ttl`
+strategy scores freshness, so expiring items can also rank lower before they
+expire.
+
+### Duplicates
+
+```ts
+const guard = new ContextGuard({ maxTokens: 4000, dedupe: true });
+// or: dedupe: { threshold: 0.85, nearDuplicates: true, minLength: 40 }
+guard.dedupe(); // merge duplicates already in the buffer, on demand
+```
+
+Two items are compared only when they share an identity: messages by role and
+name, files by path, tool results by tool name and error flag, plan steps by
+number, images by URL. Exact duplicates (ignoring whitespace) and near
+duplicates (word 3-gram Jaccard ≥ `threshold`, default `0.9`) are merged. The
+newest copy stays, inherits the pin and the highest priority, and counts the
+merges in `meta.duplicates`. The older copy is recorded with reason
+`duplicate`.
+
+### Per-kind sub-budgets
+
+```ts
+new ContextGuard({ maxTokens: 8000, kindBudgets: { "tool-result": 2000, image: 1500 } });
+```
+
+A kind over its sub-budget drops its own worst items first. Other kinds are
+not touched. Protected items count towards their kind but are never dropped.
+
+### Protected system messages
+
+`protectSystem: true` treats every system message like a pinned item.
+`guard.isProtected(id)` tells you whether an item can be evicted.
+
+### Events and history
+
+```ts
+const off = guard.on("evict", (record) => log.info(record.label, record.reason, record.detail));
+guard.on("add", (item) => metrics.count(item.kind));
+guard.on("summarize", (summary) => log.info(`summary replaced ${summary.replaced} items`));
+guard.on("warning", (message) => log.warn(message));
+off(); // unsubscribe
+guard.evictionHistory(); // last `historyLimit` (default 200) evictions
+```
+
+Every eviction record has `at` (wall-clock ms) and, when useful, `detail`. A
+listener that throws never breaks eviction; the error becomes a report
+warning. The history survives `consumeEvictions` and `clearEvictionLog()`.
+
+### `explain()`
+
+```ts
+for (const entry of guard.explain()) console.log(entry.message);
+// "src/huge.ts [t1] was dropped during add: it ranked lowest while the buffer
+//  was over the token budget (needs 1410 tokens; only 112 fit beside protected
+//  items), score 0.900, 1410 tokens."
+// "system [s1] is kept: it is pinned and is never evicted."
+guard.explain("t1"); // one item
+```
+
+Entries are `dropped` (from the history), `kept` or `would-drop` (a dry run of
+the current budget). `explainBudget()` is the structured plan behind it.
+
+### Stats
+
+`guard.stats()` returns `items`, `tokens`, `budget`, `remaining`,
+`utilization`, `overBudget`, `pinned`, `protected`, `protectedTokens`,
+`byKind` (items and tokens per kind), lifetime `evictions` per reason,
+`summaries`, `offloaded`, `expiring`, `estimator` and `strategy`.
+
+### Snapshots
+
+```ts
+const before = guard.snapshot();   // deep copy of the versioned state
+// ... risky step ...
+guard.restore(before);             // in place: hooks, tokenizer and callbacks stay
+const json = guard.serialize();    // persist across processes
+const again = ContextGuard.fromJSON(json, { tokenizer, summarizer });
+```
+
+TTLs, priorities, `protectSystem`, `dedupe` and `kindBudgets` are saved.
+Callbacks, hooks, the offload list and the eviction history are not.
+
+### Concurrency
+
+The core is synchronous. The async calls (`compactAsync()`,
+`exportWithReportAsync()`) run one at a time per guard, so two overlapping
+compactions cannot summarize or subtract the same items twice. Items added or
+removed while a summarizer runs are respected: only items still held are
+dropped.
+
+---
+
 ## Strategies
 
 Select by name at runtime, or pass an instance:
@@ -403,7 +558,9 @@ guard.setStrategy("my-strategy");
 | `recency-role` | Recent turns and important roles. The default. |
 | `importance` | Caller-supplied paths, symbols and terms. |
 | `semantic` | Similarity to the current `goal` string. |
-| `composite` | Weighted mean of the three above. |
+| `composite` | Weighted mean of recency-role, importance, semantic, and optionally priority and TTL. |
+| `priority` | `priority` mapped to `[0, 1]` (`0.5` at priority 0). Meant for blending. |
+| `ttl` | Fraction of the item's lifetime left; `1` without an expiry. Meant for blending. |
 
 ### `recency-role`
 
@@ -458,7 +615,30 @@ are used.
 ### `composite`
 
 Weighted mean. Defaults: `recencyRole 0.45`, `importance 0.30`,
-`semantic 0.25`. Weights are normalized, so they need not sum to 1.
+`semantic 0.25`, `priority 0`, `ttl 0`. Weights are normalized, so they need
+not sum to 1. Give `priority` or `ttl` a weight to blend them in:
+
+```ts
+new ContextGuard({ maxTokens: 4000, strategy: "composite", weights: { semantic: 0.4, ttl: 0.2 } });
+```
+
+### Compose your own
+
+```ts
+import { createWeightedStrategy, createRecencyRoleStrategy, createSemanticStrategy, createTtlStrategy } from "freebuff-context-guard";
+
+const freshAndRelevant = createWeightedStrategy({
+  name: "fresh-and-relevant",
+  parts: [
+    { strategy: createRecencyRoleStrategy(), weight: 2 },
+    { strategy: createSemanticStrategy(), weight: 1 },
+    { strategy: createTtlStrategy(), weight: 1 },
+  ],
+});
+new ContextGuard({ maxTokens: 4000, strategies: [freshAndRelevant], strategy: "fresh-and-relevant" });
+```
+
+A part that throws scores `0` instead of failing the whole score.
 
 ### Custom strategy
 
@@ -506,8 +686,27 @@ const report = await guard.exportWithReportAsync({ consumeEvictions: true });
 ```
 
 The summary is stored as a pinned system message with `meta.summary = true`.
-If the summarizer throws or returns empty text, the guard records a warning and
-drops the items. It never throws on an eviction path.
+A summarizer may be async or sync.
+
+**Fallback, timeout and the shrink rule.**
+
+```ts
+import { createExtractiveSummarizer } from "freebuff-context-guard";
+
+new ContextGuard({
+  maxTokens: 3000,
+  summarizer: callMyModel,
+  summarizerTimeoutMs: 10_000,
+  fallbackSummarizer: createExtractiveSummarizer(), // deterministic, no model
+});
+```
+
+The guard asks the summarizer, then the fallback. A result is rejected when
+the call throws, times out, returns empty text, or returns a summary that is
+not smaller than the items it replaces; a summary that grows the buffer would
+otherwise push more items out. When nothing usable comes back, the items are
+dropped and the report says why. Expired and duplicate items are never sent to
+a summarizer. The guard never throws on an eviction path.
 
 ---
 
@@ -629,50 +828,70 @@ const reply = await anthropic.messages.create({
 
 ## Token estimation
 
-The built-in estimators count characters, split code from prose, and charge one
-token per non-ASCII character. They need no model and no dependency. Results
-are rounded up, so the estimate is conservative.
+The default estimator needs no model and no dependency. Its `lexical`
+algorithm splits text into runs and charges each run roughly what a byte-pair
+tokenizer would:
 
-| Profile | Prose chars/token | Code chars/token |
-| --- | --- | --- |
-| `gpt` | 4.5 | 3.6 |
-| `claude` | 4.2 | 3.4 |
-| `deepseek` | 4.3 | 3.45 |
-| `llama` | 4.0 | 3.2 |
-| `gemini` | 4.1 | 3.4 |
-| `mistral` | 4.3 | 3.5 |
-| `qwen` | 4.2 | 3.4 |
-| `generic` | 4.4 | 3.5 |
+| Run | Cost |
+| --- | --- |
+| word, per camelCase part | `ceil(letters / 9)`; accented Latin letters weigh 3 |
+| digits | `ceil(digits / 2)` |
+| punctuation | `ceil(chars / 4)` |
+| whitespace | `1` if it holds a line break, plus `ceil((spaces - 1) / 8)`; single spaces are free |
+| Cyrillic, Greek, Arabic, Hebrew, Indic, Thai | `ceil(letters / 2)` |
+| CJK ideograph, kana, Hangul | `1` per character |
+| emoji and other astral symbols | `2` per code point (ZWJ and modifiers `1`) |
+
+The total is multiplied by a per-family scale (`gpt 1.0`, `deepseek`,
+`llama`, `gemini`, `qwen 1.1`, `mistral 1.15`, `claude` and `generic 1.2`)
+and rounded up. Every run cost grows with its length and is sub-additive, so
+**inserting any character never lowers the count**; `truncateContent()`
+depends on that. The 0.4 `char-ratio` algorithm is not monotonic under
+insertion.
+
+Measured with `npm run calibrate` against `gpt-tokenizer` on 30 samples
+(project source, README, JSON, logs, hashes, CJK, Cyrillic, accents, emoji):
+
+| Estimator | vs o200k: mean error | worst under-count | samples under-counted |
+| --- | --- | --- | --- |
+| `lexical:gpt` (0.5 default for `gpt`) | +13.6% | −16.7% | 2 of 30 |
+| `lexical:generic` (0.5 default) | +36.8% | 0% | 0 of 30 |
+| `char-ratio:gpt` (0.4 default) | +6.2% | −70.0% | 12 of 30 |
+
+The 0.4 average looked close only because large over-counts (Cyrillic ×2.7,
+prose) cancelled large under-counts (JSON ½, indented code ⅓, hashes ¼). An
+under-count is the dangerous direction: the request overflows the model
+window. The lexical estimate is still a heuristic; random base64 and very long
+runs of indentation can be under-counted.
+
+The old algorithm stays available: `createHeuristicEstimator({ algorithm:
+"char-ratio" })`, or pass `proseCharsPerToken` / `codeCharsPerToken`, which
+selects it automatically. `heuristicCount()` and `lexicalCount()` are exported.
+
+### Exact tokenizers
+
+```ts
+import { encode } from "gpt-tokenizer";
+import { createTokenizerEstimator } from "freebuff-context-guard";
+
+const tokenizer = createTokenizerEstimator({
+  name: "o200k",
+  encode,              // or count: (text) => number
+  cacheSize: 1024,     // LRU; 0 disables
+  fallback: createHeuristicEstimator({ model: "gpt" }),
+  onError: (error) => log.warn(error),
+});
+const guard = new ContextGuard({ maxTokens: 6000, tokenizer });
+```
+
+The wrapper caches counts, so recounts after `setTokenizer()` or a restore are
+cheap, and it never throws: a failing tokenizer or a non-numeric result falls
+back to the heuristic and is counted in `tokenizer.stats().fallbacks`. Any
+object with `name` and `count(text)` also works as `tokenizer`.
 
 A small fixed overhead is added per item kind for structural fields (role,
 path, tool name). An image costs a fixed price by detail level instead:
 `low` 85, `auto` 340, `high` 765 tokens, plus the caption and the link.
-Calibrated against `gpt-tokenizer` on the package source and a prose sample:
-
-| Profile | Mean absolute error | Direction |
-| --- | --- | --- |
-| `gpt` | 10.8% | all samples over-count, by 7.6% to 15.5% |
-| `generic` | 13.7% | over-counts |
-| `deepseek` | 15.5% | over-counts |
-| `claude` | 17.6% | over-counts |
-| `llama` | 24.5% | over-counts |
-
-Over-counting is intentional: a budget that is slightly too small is safer
-than a request that exceeds the model window. Run `npm run calibrate` after
-`npm install` to reproduce the numbers.
-
-For an exact count, inject a tokenizer:
-
-```ts
-const guard = new ContextGuard({
-  maxTokens: 6000,
-  tokenizer: {
-    name: "tiktoken:o200k",
-    count: (text) => encode(text).length,
-  },
-});
-```
-
 Token counts are recomputed on restore with the active estimator. They are not
 trusted from the saved file.
 
@@ -682,13 +901,18 @@ trusted from the saved file.
 
 | Module | Main exports |
 | --- | --- |
-| `ContextGuard` | `add`, `addMessage`, `addFileChunk`, `replaceFileChunk`, `addToolResult`, `addImage`, `addPlanStep`, `appendText`, `export`, `exportWithReport`, `exportAsync`, `exportWithReportAsync`, `compact`, `compactAsync`, `explainBudget`, `pin`, `unpin`, `pinMatching`, `setPriority`, `setStrategy`, `setGoal`, `setImportance`, `setBudget`, `setTokenizer`, `stats`, `droppedItems`, `recall`, `clearOffload`, `serialize`, `toJSON`, `ContextGuard.fromJSON`, `ContextGuard.fromState` |
+| `ContextGuard` | `add`, `addMessage`, `addFileChunk`, `replaceFileChunk`, `addToolResult`, `addImage`, `addPlanStep`, `appendText`, `export`, `exportWithReport`, `exportAsync`, `exportWithReportAsync`, `compact`, `compactAsync`, `explainBudget`, `explain`, `pin`, `unpin`, `pinMatching`, `isProtected`, `setPriority`, `setStrategy`, `setGoal`, `setImportance`, `setBudget`, `setTokenizer`, `stats`, `dedupe`, `on`, `off`, `evictionHistory`, `droppedItems`, `recall`, `clearOffload`, `snapshot`, `restore`, `serialize`, `toJSON`, `ContextGuard.fromJSON`, `ContextGuard.fromState` |
+| `trim` | `planTrim`, `compareWorstFirst` |
+| `explain` | `describeReason`, `buildExplanations` |
+| `summarize` | `createExtractiveSummarizer`, `callSummarizer`, `SummarizerTimeoutError` |
+| `dedupe` | `identityKey`, `textSimilarity`, `shingles`, `jaccard`, `normalizeForDedupe` |
 | `format` | `formatPromptText`, `toChatMessages`, `toOpenAIMessages`, `toOpenAIVisionMessages`, `toAnthropicPayload`, `toGeminiPayload`, `toMistralMessages`, `fromOpenAIMessages`, `fromAnthropicMessages`, `fromGeminiContents`, `fromMistralMessages` |
 | `device` | `deviceEventsToInputs`, `parseDeviceStream` |
 | `ingest` | `parseTranscript`, `parseTranscriptDetailed`, `normalizeEntry`, `detectFormat`, `ingestEntries` |
 | `config` | `parseConfig`, `stripJsonComments`, `CONFIG_FILE_NAMES` |
-| `tokens` | `createHeuristicEstimator`, `heuristicCount`, `estimateItemTokens`, `truncateContent`, `TRUNCATION_MARKER`, `IMAGE_TOKEN_COST`, `calibrate`, `MODEL_PROFILES`, `MODEL_FAMILIES` |
-| `scoring` | `createRecencyRoleStrategy`, `createImportanceStrategy`, `createSemanticStrategy`, `createCompositeStrategy`, `StrategyRegistry` |
+| `tokens` | `createHeuristicEstimator`, `createTokenizerEstimator`, `lexicalCount`, `heuristicCount`, `LEXICAL_TUNING`, `estimateItemTokens`, `truncateContent`, `TRUNCATION_MARKER`, `IMAGE_TOKEN_COST`, `calibrate`, `MODEL_PROFILES`, `MODEL_FAMILIES` |
+| `scoring` | `createRecencyRoleStrategy`, `createImportanceStrategy`, `createSemanticStrategy`, `createCompositeStrategy`, `createPriorityStrategy`, `createTtlStrategy`, `createWeightedStrategy`, `StrategyRegistry` |
+| `cli` (`freebuff-context-guard/cli`) | `run`, `parseArgs`, `helpText`, `exitCodeFor`, `EXIT_CODES`, `CLI_COMMANDS`, `CLI_VERSION` |
 | `serialization` | `deserialize`, `STATE_VERSION`, `migrateState`, `parseState` |
 | `errors` | `ContextGuardError` and typed subclasses |
 
@@ -708,6 +932,31 @@ them. Image items are saved with their link, caption and detail hint.
 ---
 
 ## Compatibility
+
+0.5.0 keeps every 0.4.0 call working, and 0.4.0 state files load without
+changes. What can change for you:
+
+- **Token counts changed.** The default estimator is now `lexical`. Code,
+  JSON and logs count higher than before (closer to real tokenizers), plain
+  prose and non-Latin scripts may count lower. A buffer that fit before may
+  drop more code. Pass `algorithm: "char-ratio"` to keep the 0.4 numbers.
+- **Type unions grew.** `EvictionReason` gained `kind-budget`, `expired` and
+  `duplicate`, so `droppedByReason` and `stats().evictions` have seven keys. A
+  `switch` over every reason, or an exact `toEqual` on `droppedByReason`,
+  needs updating. `CompositeWeights` gained optional `priority` and `ttl`.
+  `Summarizer` may now return synchronously.
+- **Eviction is smarter.** An item that can never fit is dropped alone instead
+  of flushing the buffer first, and smaller items are backfilled into the room
+  a large drop leaves. Some reports list fewer drops than 0.4 did.
+- **Summaries must shrink.** A summary that is not smaller than what it
+  replaces is rejected; the items are dropped instead.
+- **Warnings are kept until the next report.** Warnings raised while adding
+  items (a failing strategy, a throwing hook) used to be lost.
+- **CLI exit codes.** An unknown strategy or an invalid budget now exits `2`
+  (usage) instead of `1`. New code `3` only with `--strict`.
+- **The CLI no longer runs when imported** by a script whose name ends in
+  `cli.js`; only `fcg`, `node dist/cli.js` and the npm shims run it.
+- No runtime dependency was added.
 
 0.4.0 is additive over 0.3.0:
 
@@ -750,22 +999,29 @@ See [CHANGELOG.md](CHANGELOG.md) for the full list.
 ## Development
 
 ```bash
-npm install         # supported install for a clone or a contribution
-npm run typecheck   # tsc --noEmit
-npm test            # build, then vitest
-npm run verify      # typecheck, build, tests
-npm run calibrate   # compare heuristics with gpt-tokenizer
-npm run bench       # synthetic strategy comparison
-npm run example     # run the agent loop example
+npm install            # supported install for a clone or a contribution
+npm run lint           # eslint (flat config, typescript-eslint)
+npm run typecheck      # tsc --noEmit, strict
+npm test               # build, then vitest
+npm run test:coverage  # vitest with v8 coverage into coverage/
+npm run verify         # lint, typecheck, build, tests, check:dist
+npm run check:dist     # entry files exist, ESM/CJS parity, CLI shebang and version
+npm run calibrate      # compare estimators with gpt-tokenizer
+npm run bench          # synthetic strategy comparison
+npm run example        # run the agent loop example
 ```
 
 `npm install` is the supported install for a clone or a contribution. No
-lockfile is committed, so use `npm install`, not `npm ci`. CI runs `npm install`
-and `npm run verify` on every push to `main` and on every pull request
-(`.github/workflows/ci.yml`, Node 20). A pull request branch must be up to date
-with `main` before it can merge, so CI always tests the latest `main`.
+lockfile is committed, so use `npm install`, not `npm ci`. CI
+(`.github/workflows/ci.yml`) runs lint, typecheck, build, tests, `check:dist`
+and `npm pack --dry-run` on Node 20, 22 and 24, plus a coverage run on Node 22
+whose summary appears on the workflow page. The required `verify` check passes
+only when all of them pass. A pull request branch must be up to date with
+`main` before it can merge.
 
-118 tests. Node.js 20 or newer. Keep the package free of runtime dependencies.
+Runnable examples live in [`examples/`](examples/README.md) and are executed by
+the test suite. Node.js 20 or newer. Keep the package free of runtime
+dependencies.
 
 See [CONTRIBUTING.md](CONTRIBUTING.md) for the rules.
 

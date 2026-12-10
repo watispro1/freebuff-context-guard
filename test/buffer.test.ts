@@ -136,7 +136,8 @@ describe("bounded buffer", () => {
     const guard = new ContextGuard({
       maxTokens: 40,
       tokenizer: estimator,
-      summarizer: async () => "s".repeat(400),
+      // Smaller than the two items it replaces, but larger than the budget.
+      summarizer: async () => "s".repeat(300),
     });
     guard.addMessage({ role: "user", content: `a ${"y".repeat(200)}` });
     guard.addMessage({ role: "user", content: `b ${"y".repeat(200)}` });
@@ -278,6 +279,9 @@ describe("priority and planning", () => {
     expect(report.droppedByReason).toEqual({
       "token-budget": 0,
       "item-limit": 0,
+      "kind-budget": 0,
+      expired: 0,
+      duplicate: 0,
       manual: 1,
       "replaced-by-summary": 0,
     });

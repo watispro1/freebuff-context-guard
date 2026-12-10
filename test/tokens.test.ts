@@ -22,9 +22,9 @@ describe("token estimation", () => {
     }
   });
 
-  it("is conservative for long ASCII text", () => {
+  it("is conservative for long ASCII text with the char-ratio algorithm", () => {
     for (const family of MODEL_FAMILIES) {
-      const estimator = createHeuristicEstimator({ model: family });
+      const estimator = createHeuristicEstimator({ model: family, algorithm: "char-ratio" });
       const text = "a".repeat(4000);
       const count = estimator.count(text);
       const profile = MODEL_PROFILES[family];

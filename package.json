@@ -1,7 +1,7 @@
 {
   "name": "freebuff-context-guard",
-  "version": "0.4.0",
-  "description": "Budget-bounded context and memory buffer for AI coding agents: typed items, priorities, pluggable eviction scoring, summarization, provider adapters, token estimation and a configurable CLI.",
+  "version": "0.5.0",
+  "description": "Budget-bounded context and memory buffer for AI coding agents: typed items, priorities, TTLs, dedupe, per-kind budgets, pluggable eviction scoring, summarization with fallback, explainable evictions, exact-tokenizer hooks and a CLI.",
   "keywords": [
     "llm",
     "context",
@@ -10,9 +10,11 @@
     "coding-agent",
     "token-budget",
     "context-window",
+    "tokenizer",
+    "summarization",
     "typescript"
   ],
-  "author": "Alteric Turner",
+  "author": "Alteric Turner (https://github.com/watispro1)",
   "license": "MIT",
   "repository": {
     "type": "git",
@@ -28,14 +30,24 @@
   "types": "./dist/index.d.ts",
   "exports": {
     ".": {
-      "types": "./dist/index.d.ts",
-      "import": "./dist/index.js",
-      "require": "./dist/index.cjs"
+      "import": {
+        "types": "./dist/index.d.ts",
+        "default": "./dist/index.js"
+      },
+      "require": {
+        "types": "./dist/index.d.cts",
+        "default": "./dist/index.cjs"
+      }
     },
     "./cli": {
-      "types": "./dist/cli.d.ts",
-      "import": "./dist/cli.js",
-      "require": "./dist/cli.cjs"
+      "import": {
+        "types": "./dist/cli.d.ts",
+        "default": "./dist/cli.js"
+      },
+      "require": {
+        "types": "./dist/cli.d.cts",
+        "default": "./dist/cli.cjs"
+      }
     },
     "./package.json": "./package.json"
   },
@@ -53,24 +65,34 @@
   "engines": {
     "node": ">=20"
   },
+  "publishConfig": {
+    "access": "public"
+  },
   "scripts": {
     "build": "tsup && node scripts/postbuild.mjs",
     "typecheck": "tsc --noEmit",
-    "test": "vitest run",
+    "lint": "eslint .",
     "pretest": "npm run build",
-    "verify": "npm run typecheck && npm run build && vitest run",
-    "calibrate": "node scripts/calibrate.mjs",
+    "test": "vitest run",
+    "test:coverage": "vitest run --coverage",
+    "check:dist": "node scripts/check-dist.mjs",
+    "verify": "npm run lint && npm run typecheck && npm run build && vitest run && npm run check:dist",
     "prepublishOnly": "npm run verify",
-    "bench": "node scripts/bench.mjs",
+    "calibrate": "node scripts/calibrate.mjs",
     "prebench": "npm run build",
-    "example": "node examples/agent-loop.mjs",
-    "preexample": "npm run build"
+    "bench": "node scripts/bench.mjs",
+    "preexample": "npm run build",
+    "example": "node examples/agent-loop.mjs"
   },
   "devDependencies": {
+    "@eslint/js": "^10.0.1",
     "@types/node": "^26.6.11",
+    "@vitest/coverage-v8": "^2.1.9",
+    "eslint": "^10.16.0",
     "gpt-tokenizer": "^4.1.2",
     "tsup": "^8.3.5",
     "typescript": "^5.7.2",
+    "typescript-eslint": "^8.75.0",
     "vitest": "^2.1.8"
   }
 }

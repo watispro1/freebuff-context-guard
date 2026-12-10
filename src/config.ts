@@ -20,7 +20,7 @@
  * }
  * ```
  */
-import type { ModelFamily } from "./types.js";
+import type { ItemKind, ModelFamily } from "./types.js";
 import type { IngestFormat } from "./ingest.js";
 import { CliConfigError } from "./errors.js";
 import { MODEL_FAMILIES } from "./tokens.js";
@@ -66,7 +66,18 @@ export interface GuardConfig {
   offload?: number;
   /** Keep only the newest excerpt per file path. */
   replaceFiles?: boolean;
+  /** Merge exact and near duplicates. */
+  dedupe?: boolean;
+  /** Never evict system messages. */
+  protectSystem?: boolean;
+  /** Per-kind token sub-budgets. */
+  kindBudgets?: Partial<Record<ItemKind, number>>;
+  /** Exit with code 3 when protected items exceed the budget. */
+  strict?: boolean;
 }
+
+/** Item kinds accepted as `kindBudgets` keys. */
+const CONFIG_KINDS: readonly ItemKind[] = ["message", "file", "tool-result", "plan-step", "image"];
 
 function isRecord(value: unknown): value is Record<string, unknown> {
   return typeof value === "object" && value !== null && !Array.isArray(value);
@@ -177,6 +188,10 @@ const KNOWN_KEYS: ReadonlySet<string> = new Set([
   "maxItemTokens", "max-item-tokens",
   "offload",
   "replaceFiles", "replace-files",
+  "dedupe",
+  "protectSystem", "protect-system",
+  "kindBudgets", "kind-budgets",
+  "strict",
 ]);
 
 /**
@@ -224,6 +239,24 @@ export function parseConfig(text: string, source = ".fcgrc"): GuardConfig {
   );
   const offload = readNonNegativeInteger(parsed.offload, "offload", source);
   const replaceFiles = readBoolean(parsed.replaceFiles ?? parsed["replace-files"], "replaceFiles", source);
+  const dedupe = readBoolean(parsed.dedupe, "dedupe", source);
+  const protectSystem = readBoolean(parsed.protectSystem ?? parsed["protect-system"], "protectSystem", source);
+  const strict = readBoolean(parsed.strict, "strict", source);
+  let kindBudgets: Partial<Record<ItemKind, number>> | undefined;
+  const kindValue = parsed.kindBudgets ?? parsed["kind-budgets"];
+  if (kindValue !== undefined) {
+    if (!isRecord(kindValue)) throw new CliConfigError(`"kindBudgets" must be an object of kind: tokens.`, source);
+    kindBudgets = {};
+    for (const [kind, value] of Object.entries(kindValue)) {
+      if (!CONFIG_KINDS.includes(kind as ItemKind)) {
+        throw new CliConfigError(`"kindBudgets" has an unknown kind "${kind}". Use ${CONFIG_KINDS.join(", ")}.`, source);
+      }
+      if (typeof value !== "number" || !Number.isInteger(value) || value < 0) {
+        throw new CliConfigError(`"kindBudgets.${kind}" must be a non-negative integer.`, source);
+      }
+      kindBudgets[kind as ItemKind] = value;
+    }
+  }
 
   let model: ModelFamily | undefined;
   const modelValue = readString(parsed.model, "model", source);
@@ -266,6 +299,10 @@ export function parseConfig(text: string, source = ".fcgrc"): GuardConfig {
     ...(maxItemTokens !== undefined ? { maxItemTokens } : {}),
     ...(offload !== undefined ? { offload } : {}),
     ...(replaceFiles !== undefined ? { replaceFiles } : {}),
+    ...(dedupe !== undefined ? { dedupe } : {}),
+    ...(protectSystem !== undefined ? { protectSystem } : {}),
+    ...(kindBudgets !== undefined ? { kindBudgets } : {}),
+    ...(strict !== undefined ? { strict } : {}),
     pins: readStringArray(parsed.pin ?? parsed.pins ?? parsed.paths, "pin", source),
     pinSymbols: readStringArray(parsed.pinSymbols ?? parsed["pin-symbols"] ?? parsed.symbols, "pinSymbols", source),
     terms: readStringArray(parsed.terms ?? parsed.term, "terms", source),
