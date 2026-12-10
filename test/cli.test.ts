@@ -130,7 +130,8 @@ describe("fcg CLI", () => {
   });
 
   it("prints the current version", () => {
-    expect(fcg(["--version"]).stdout.trim()).toBe("0.4.0");
+    const pkg = JSON.parse(readFileSync(new URL("../package.json", import.meta.url), "utf8")) as { version: string };
+    expect(fcg(["--version"]).stdout.trim()).toBe(pkg.version);
   });
 
   it("supports --json as an alias and --explain accounting", () => {
