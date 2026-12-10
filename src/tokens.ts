@@ -164,6 +164,13 @@ export const IMAGE_TOKEN_COST: Readonly<Record<ImageDetail, number>> = Object.fr
 });
 
 /**
+ * Fixed link cost for a `data:` URL. The base64 payload can be hundreds of
+ * kilobytes, but the provider charges for the image, not for the carrier
+ * string, so counting it per character would be badly wrong.
+ */
+export const DATA_URL_LINK_TOKENS = 8;
+
+/**
  * Estimate the token cost of one already-built item.
  *
  * The content is counted with the estimator, then a small fixed overhead is
@@ -178,7 +185,7 @@ export function estimateItemTokens(estimator: TokenEstimator, item: ContextItem)
   if (item.kind === "image") {
     const fixed = IMAGE_TOKEN_COST[item.detail ?? "auto"] ?? IMAGE_TOKEN_COST.auto;
     const caption = item.content ? estimator.count(item.content) : 0;
-    const link = estimator.count(item.url);
+    const link = item.url.startsWith("data:") ? DATA_URL_LINK_TOKENS : estimator.count(item.url);
     return Math.max(1, fixed + caption + link + overhead);
   }
   let structural = 0;
