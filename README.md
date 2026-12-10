@@ -637,7 +637,8 @@ npm run calibrate   # compare heuristics with gpt-tokenizer
 `npm install` is the supported install for a clone or a contribution. No
 lockfile is committed, so use `npm install`, not `npm ci`. CI runs `npm install`
 and `npm run verify` on every push to `main` and on every pull request
-(`.github/workflows/ci.yml`, Node 20).
+(`.github/workflows/ci.yml`, Node 20). A pull request branch must be up to date
+with `main` before it can merge, so CI always tests the latest `main`.
 
 86 tests. Node.js 20 or newer. Keep the package free of runtime dependencies.
 
