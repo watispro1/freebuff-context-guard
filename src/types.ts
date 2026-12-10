@@ -467,6 +467,16 @@ export interface ContextGuardOptions {
   idFactory?: () => string;
   /** Clock used for `seq` bookkeeping. Defaults to an internal counter. */
   now?: () => number;
+  /**
+   * Cut file excerpts and tool results above this content token size, keeping
+   * the head and the tail. Default: no limit.
+   */
+  maxItemTokens?: number;
+  /**
+   * Keep this many dropped items available to `recall()`. Default `0`, which
+   * keeps none. Not persisted by `serialize()`.
+   */
+  offload?: number;
 }
 
 /** Resolved options exposed by {@link ContextGuard.options}. */
@@ -495,6 +505,10 @@ export interface ResolvedContextGuardOptions {
   readonly hasSummarizer: boolean;
   /** True when an embedding provider is configured. */
   readonly hasEmbedder: boolean;
+  /** Content token limit for file excerpts and tool results, or `Infinity`. */
+  readonly maxItemTokens: number;
+  /** Number of dropped items kept for `recall()`. */
+  readonly offload: number;
 }
 
 /** Summary statistics from {@link ContextGuard.stats}. */
