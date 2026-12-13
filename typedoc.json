@@ -4,7 +4,7 @@
   "entryPoints": ["src/index.ts", "src/node.ts", "src/cli.ts"],
   "out": "docs/api",
   "tsconfig": "tsconfig.json",
-  "readme": "none",
+  "readme": "README.md",
   "excludePrivate": true,
   "excludeInternal": true,
   "includeVersion": true,
