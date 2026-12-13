@@ -9,6 +9,7 @@ import { createImportanceStrategy } from "./importance.js";
 import { createSemanticStrategy } from "./semantic.js";
 import { createCompositeStrategy } from "./composite.js";
 import { createPriorityStrategy, createTtlStrategy } from "./priority-ttl.js";
+import { createRelevanceStrategy } from "./relevance.js";
 
 /** Name of the strategy used when none is configured. */
 export const DEFAULT_STRATEGY_NAME = "recency-role";
@@ -27,7 +28,7 @@ export interface BuiltInStrategyOptions {
 
 /**
  * Build the built-in strategies: `recency-role`, `importance`, `semantic`,
- * `composite`, `priority` and `ttl`.
+ * `composite`, `priority`, `ttl` and `relevance`.
  *
  * @param options - Optional weights and embedding provider.
  * @returns One strategy per built-in name.
@@ -48,6 +49,7 @@ export function createBuiltInStrategies(options: BuiltInStrategyOptions = {}): S
     }),
     createPriorityStrategy(),
     createTtlStrategy(),
+    createRelevanceStrategy(),
   ];
 }
 

@@ -39,6 +39,12 @@ export interface ItemBase {
   expiresAt?: number;
   /** Wall-clock time the item was added, set when it has an expiry. */
   addedAt?: number;
+  /**
+   * Named section (scope) the item belongs to, for example `"plan"`,
+   * `"repo-map"` or `"scratch"`. Sections can carry their own token budget
+   * (`sectionBudgets`) and be cleared together with `clearSection()`.
+   */
+  section?: string;
 }
 
 /** A chat message item: system, user, assistant or tool. */
@@ -136,6 +142,8 @@ export interface AddMessageInput {
   ttlMs?: number;
   /** Drop the item at this wall-clock time (ms since the epoch). Wins over `ttlMs`. */
   expiresAt?: number;
+  /** Named section (scope) for the item. */
+  section?: string;
 }
 
 /** Accepted input for {@link ContextGuard.addFileChunk}. */
@@ -162,6 +170,8 @@ export interface AddFileChunkInput {
   ttlMs?: number;
   /** Drop the item at this wall-clock time (ms since the epoch). Wins over `ttlMs`. */
   expiresAt?: number;
+  /** Named section (scope) for the item. */
+  section?: string;
 }
 
 /** Accepted input for {@link ContextGuard.addToolResult}. */
@@ -184,6 +194,8 @@ export interface AddToolResultInput {
   ttlMs?: number;
   /** Drop the item at this wall-clock time (ms since the epoch). Wins over `ttlMs`. */
   expiresAt?: number;
+  /** Named section (scope) for the item. */
+  section?: string;
 }
 
 /** Accepted input for {@link ContextGuard.addImage}. */
@@ -208,6 +220,8 @@ export interface AddImageInput {
   ttlMs?: number;
   /** Drop the item at this wall-clock time (ms since the epoch). Wins over `ttlMs`. */
   expiresAt?: number;
+  /** Named section (scope) for the item. */
+  section?: string;
 }
 
 /** Accepted input for {@link ContextGuard.addPlanStep}. */
@@ -230,6 +244,8 @@ export interface AddPlanStepInput {
   ttlMs?: number;
   /** Drop the item at this wall-clock time (ms since the epoch). Wins over `ttlMs`. */
   expiresAt?: number;
+  /** Named section (scope) for the item. */
+  section?: string;
 }
 
 /** Options accepted by pin operations. */
@@ -394,6 +410,7 @@ export type EvictionReason =
   | "token-budget"
   | "item-limit"
   | "kind-budget"
+  | "section-budget"
   | "expired"
   | "duplicate"
   | "manual"
@@ -545,8 +562,21 @@ export interface ExportOptions {
 
 /** Options accepted by the {@link ContextGuard} constructor. */
 export interface ContextGuardOptions {
-  /** Hard token budget for exported context. */
+  /**
+   * Hard token budget for exported context. With `maxOutputTokens`, this is
+   * the model's context window and the input budget is the difference.
+   */
   maxTokens: number;
+  /**
+   * Tokens reserved for the model's response. The input budget becomes
+   * `maxTokens - maxOutputTokens`. Default `0`.
+   */
+  maxOutputTokens?: number;
+  /**
+   * Token sub-budgets per named section, for example `{ scratch: 2000 }`.
+   * Items over their section's budget are dropped with `section-budget`.
+   */
+  sectionBudgets?: Record<string, number>;
   /** Maximum number of exported items. Defaults to `Infinity`. */
   maxItems?: number;
   /**
@@ -664,6 +694,12 @@ export interface ResolvedContextGuardOptions {
   readonly dedupe: false | Readonly<Required<DedupeOptions>>;
   /** Per-kind sub-budgets. */
   readonly kindBudgets: Readonly<Partial<Record<ItemKind, number>>>;
+  /** Per-section token sub-budgets. */
+  readonly sectionBudgets: Readonly<Record<string, number>>;
+  /** Tokens reserved for the response. */
+  readonly maxOutputTokens: number;
+  /** Input budget used for trimming: `maxTokens - maxOutputTokens`. */
+  readonly inputBudget: number;
   /** True when a fallback summarizer is configured. */
   readonly hasFallbackSummarizer: boolean;
 }
@@ -696,6 +732,12 @@ export interface GuardStats {
   readonly protectedTokens: number;
   /** Item count and tokens per kind. */
   readonly byKind: Readonly<Record<ItemKind, { readonly items: number; readonly tokens: number }>>;
+  /** Items and tokens per named section (items without a section are not listed). */
+  readonly bySection: Readonly<Record<string, { readonly items: number; readonly tokens: number }>>;
+  /** Tokens reserved for the response (`maxOutputTokens`). */
+  readonly reserved: number;
+  /** Ids of items currently streaming (protected until their stream ends). */
+  readonly streaming: number;
   /** Evictions per reason over the guard's lifetime (since construction or `clear()`). */
   readonly evictions: Readonly<Record<EvictionReason, number>>;
   /** Summaries created. */

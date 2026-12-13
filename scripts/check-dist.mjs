@@ -37,6 +37,15 @@ const esmKeys = Object.keys(esm).sort().join(",");
 const cjsKeys = Object.keys(cjs).filter((key) => key !== "default").sort().join(",");
 if (esmKeys !== cjsKeys) problems.push("ESM and CJS builds export different names");
 
+const nodeEsm = await import(new URL("../dist/node.js", import.meta.url).href);
+const nodeCjs = createRequire(import.meta.url)("../dist/node.cjs");
+if (typeof nodeEsm.JsonFileStore !== "function") problems.push("ESM node entry does not export JsonFileStore");
+if (typeof nodeCjs.JsonFileStore !== "function") problems.push("CJS node entry does not export JsonFileStore");
+for (const name of ["fitMessages", "resolveModelPreset", "MemoryStore", "createRelevanceStrategy", "createRollingSummarizer"]) {
+  if (esm[name] === undefined) problems.push(`ESM build does not export ${name}`);
+  if (cjs[name] === undefined) problems.push(`CJS build does not export ${name}`);
+}
+
 const bin = new URL(`../${pkg.bin.fcg}`, import.meta.url);
 const binSource = readFileSync(bin, "utf8");
 if (!binSource.startsWith("#!/usr/bin/env node")) problems.push("CLI has no shebang");

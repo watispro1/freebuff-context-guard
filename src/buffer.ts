@@ -58,6 +58,7 @@ import { GuardEmitter } from "./events.js";
 import { identityKey, jaccard, normalizeForDedupe, shingles } from "./dedupe.js";
 import { callSummarizer } from "./summarize.js";
 import { buildExplanations } from "./explain.js";
+import { resolveModelPreset } from "./models.js";
 import {
   STATE_VERSION,
   migrateState,
@@ -87,6 +88,7 @@ function emptyReasonCounts(): Record<EvictionReason, number> {
     "token-budget": 0,
     "item-limit": 0,
     "kind-budget": 0,
+    "section-budget": 0,
     expired: 0,
     duplicate: 0,
     manual: 0,
@@ -130,6 +132,28 @@ function resolveKindBudgets(value: Partial<Record<ItemKind, number>> | undefined
     result[kind as ItemKind] = budget;
   }
   return result;
+}
+
+/** Validate the `sectionBudgets` option. */
+function resolveSectionBudgets(value: Record<string, number> | undefined): Record<string, number> {
+  if (value === undefined) return {};
+  if (typeof value !== "object" || value === null) throw new InvalidBudgetError("sectionBudgets must be an object.");
+  const result: Record<string, number> = {};
+  for (const [section, budget] of Object.entries(value)) {
+    if (budget === undefined) continue;
+    if (typeof budget !== "number" || !Number.isFinite(budget) || budget < 0) {
+      throw new InvalidBudgetError(`sectionBudgets.${section} must be a non-negative finite number, got ${String(budget)}.`);
+    }
+    result[section] = budget;
+  }
+  return result;
+}
+
+/** Validate a section name. */
+function assertSection(section: unknown): asserts section is string | undefined {
+  if (section !== undefined && (typeof section !== "string" || section.trim().length === 0)) {
+    throw new InvalidItemError("Item section must be a non-empty string when provided.");
+  }
 }
 
 /** Validate TTL input fields and turn them into an absolute expiry. */
@@ -181,7 +205,13 @@ export class ContextGuard {
   /** Strategy registry for this guard. Add custom strategies here. */
   readonly strategies: StrategyRegistry;
 
+  /** Input budget: the configured `maxTokens` minus the response reserve. */
   #maxTokens: number;
+  /** Tokens reserved for the response (`maxOutputTokens`). */
+  #reserve = 0;
+  #sectionBudgets: Record<string, number> = {};
+  /** Ids of items being streamed; protected until their stream ends. */
+  readonly #streaming = new Set<string>();
   #maxItems: number;
   #maxItemTokens: number;
   #offloadLimit: number;
@@ -270,8 +300,16 @@ export class ContextGuard {
     if (options.clock !== undefined && typeof options.clock !== "function") {
       throw new InvalidBudgetError("clock must be a function that returns milliseconds.");
     }
+    const reserve = options.maxOutputTokens ?? 0;
+    if (!Number.isFinite(reserve) || reserve < 0 || reserve >= options.maxTokens) {
+      throw new InvalidBudgetError(
+        `maxOutputTokens must be at least 0 and below maxTokens (${options.maxTokens}), got ${String(options.maxOutputTokens)}.`,
+      );
+    }
 
-    this.#maxTokens = options.maxTokens;
+    this.#reserve = reserve;
+    this.#maxTokens = options.maxTokens - reserve;
+    this.#sectionBudgets = resolveSectionBudgets(options.sectionBudgets);
     this.#maxItems = maxItems;
     this.#maxItemTokens = maxItemTokens;
     this.#offloadLimit = offload;
@@ -337,6 +375,30 @@ export class ContextGuard {
    * @param json - Serialized state.
    * @param overrides - Options that win over the persisted values.
    */
+  /**
+   * Create a guard sized for a known model: `maxTokens` is its context
+   * window, `maxOutputTokens` its output limit and `model` its token family
+   * (see {@link MODEL_PRESETS}). Any option in `overrides` wins.
+   *
+   * @example
+   * ```ts
+   * const guard = ContextGuard.forModel("claude-sonnet-4", { maxOutputTokens: 8000 });
+   * ```
+   *
+   * @param model - Model id, for example `gpt-4o` or `claude-sonnet-4-20250514`.
+   * @throws {@link InvalidBudgetError} for an unknown model.
+   */
+  static forModel(model: string, overrides: Partial<ContextGuardOptions> = {}): ContextGuard {
+    const preset = resolveModelPreset(model);
+    if (!preset) throw new InvalidBudgetError(`Unknown model "${model}"; pass maxTokens to the constructor instead.`);
+    return new ContextGuard({
+      maxTokens: preset.contextWindow,
+      maxOutputTokens: overrides.maxTokens !== undefined ? 0 : preset.maxOutputTokens,
+      model: preset.family,
+      ...overrides,
+    });
+  }
+
   static fromJSON(json: string, overrides: Partial<ContextGuardOptions> = {}): ContextGuard {
     const state = parseState(json);
     const guard = new ContextGuard(stateToGuardOptions(state, overrides));
@@ -368,7 +430,10 @@ export class ContextGuard {
   /** Resolved, read-only view of the active configuration. */
   get options(): ResolvedContextGuardOptions {
     return {
-      maxTokens: this.#maxTokens,
+      maxTokens: this.#maxTokens + this.#reserve,
+      maxOutputTokens: this.#reserve,
+      inputBudget: this.#maxTokens,
+      sectionBudgets: { ...this.#sectionBudgets },
       maxItems: this.#maxItems,
       deferTrim: this.#deferTrim,
       strategy: this.#strategy.name,
@@ -410,6 +475,7 @@ export class ContextGuard {
       ItemKind,
       { items: number; tokens: number }
     >;
+    const bySection: Record<string, { items: number; tokens: number }> = {};
     let pinned = 0;
     let protectedCount = 0;
     let protectedTokens = 0;
@@ -417,6 +483,11 @@ export class ContextGuard {
     for (const item of this.#items) {
       byKind[item.kind].items += 1;
       byKind[item.kind].tokens += item.tokens;
+      if (item.section !== undefined) {
+        const entry = (bySection[item.section] ??= { items: 0, tokens: 0 });
+        entry.items += 1;
+        entry.tokens += item.tokens;
+      }
       if (item.pinned) pinned += 1;
       if (this.#isProtected(item)) {
         protectedCount += 1;
@@ -438,6 +509,9 @@ export class ContextGuard {
       protected: protectedCount,
       protectedTokens,
       byKind,
+      bySection,
+      reserved: this.#reserve,
+      streaming: this.#streaming.size,
       evictions: { ...this.#lifetime },
       summaries: this.#summaries.length,
       offloaded: this.#offload.size,
@@ -478,7 +552,11 @@ export class ContextGuard {
   }
 
   #isProtected(item: ContextItem): boolean {
-    return item.pinned || (this.#protectSystem && item.kind === "message" && item.role === "system");
+    return (
+      item.pinned ||
+      (this.#protectSystem && item.kind === "message" && item.role === "system") ||
+      (this.#streaming.size > 0 && this.#streaming.has(item.id))
+    );
   }
 
   #ensureIndex(): { byId: Map<string, ContextItem>; expiring: number } {
@@ -714,15 +792,16 @@ export class ContextGuard {
     pinned: boolean | undefined,
     meta: Record<string, unknown> | undefined,
     priority: number | undefined,
-    ttl: { ttlMs?: number; expiresAt?: number } = {},
+    ttl: { ttlMs?: number; expiresAt?: number; section?: string } = {},
   ): {
     id: string;
     seq: number;
     pinned: boolean;
     priority: number;
     meta: Record<string, unknown>;
-    expiry: { expiresAt?: number; addedAt?: number };
+    expiry: { expiresAt?: number; addedAt?: number; section?: string };
   } {
+    assertSection(ttl.section);
     if (id !== undefined && (typeof id !== "string" || id.trim().length === 0)) {
       throw new InvalidItemError("Item id must be a non-empty string when provided.");
     }
@@ -730,7 +809,8 @@ export class ContextGuard {
       throw new InvalidItemError(`Duplicate item id "${id}".`);
     }
     if (priority !== undefined) assertPriority(priority);
-    const expiry = resolveExpiry(ttl, this.#wallClock);
+    const expiry: { expiresAt?: number; addedAt?: number; section?: string } = resolveExpiry(ttl, this.#wallClock);
+    if (ttl.section !== undefined) expiry.section = ttl.section;
     const seq = this.#now();
     if (!Number.isFinite(seq)) throw new InvalidItemError("Clock returned a non-finite sequence number.");
     this.#clock = Math.max(this.#clock, seq);
@@ -995,6 +1075,7 @@ export class ContextGuard {
     if (index === -1) return false;
     const [item] = this.#items.splice(index, 1);
     if (item) {
+      this.#streaming.delete(item.id);
       this.#tokenTotal -= item.tokens;
       if (this.#index) {
         this.#index.byId.delete(item.id);
@@ -1033,6 +1114,7 @@ export class ContextGuard {
   /** Drop all items and reports. Keeps configuration and the strategy registry. */
   clear(): void {
     this.#setItems([]);
+    this.#streaming.clear();
     this.#offload = new Map();
     this.#pending = [];
     this.#summaries = [];
@@ -1046,6 +1128,85 @@ export class ContextGuard {
   /** Clear recorded evictions after the caller has reported them. */
   clearEvictionLog(): void {
     this.#pending = [];
+  }
+
+  /**
+   * Items in a named section, in insertion order.
+   *
+   * @param name - Section name.
+   */
+  section(name: string): ContextItem[] {
+    return this.#items.filter((item) => item.section === name);
+  }
+
+  /**
+   * Remove every item in a section, pinned ones included. Removals are
+   * recorded as `manual` drops.
+   *
+   * @param name - Section name.
+   * @returns Number of items removed.
+   */
+  clearSection(name: string): number {
+    let removed = 0;
+    for (const item of this.section(name)) if (this.remove(item.id)) removed += 1;
+    return removed;
+  }
+
+  /**
+   * Set or clear (`undefined`) the token sub-budget of one section, then trim.
+   *
+   * @param name - Section name.
+   * @param budget - Non-negative token budget, or `undefined` to remove it.
+   */
+  setSectionBudget(name: string, budget: number | undefined): void {
+    assertSection(name);
+    const next = { ...this.#sectionBudgets };
+    if (budget === undefined) delete next[name];
+    else next[name] = budget;
+    this.#sectionBudgets = resolveSectionBudgets(next);
+    if (!this.#summarizer) this.#pruneOnAdd();
+  }
+
+  /**
+   * Start a streamed item: add it empty (or with initial content), then grow
+   * it chunk by chunk as a model or tool streams output. While the stream is
+   * open the item is protected, so other items are evicted to make room for
+   * it; when it ends it is scored and trimmed like any other item.
+   *
+   * @example
+   * ```ts
+   * const stream = guard.stream({ kind: "message", role: "assistant", content: "" });
+   * for await (const chunk of response) stream.append(chunk.text);
+   * stream.end();
+   * // or: await guard.stream({ kind: "tool-result", tool: "shell", content: "" }).consume(child.stdout);
+   * ```
+   *
+   * @param input - A message, tool result or file excerpt.
+   * @returns A handle to append to, end or abort the stream.
+   */
+  stream(input: Extract<AddItemInput, { kind: "message" | "tool-result" | "file" }>): ContextStream {
+    if (!input || typeof input !== "object" || !["message", "tool-result", "file"].includes(input.kind)) {
+      throw new InvalidItemError("stream() accepts a message, tool-result or file input.");
+    }
+    const item = this.add({ ...input, content: input.content ?? "" } as AddItemInput);
+    const id = item.id;
+    if (!this.get(id)) return new ContextStream(this, id, () => undefined, () => false);
+    this.#streaming.add(id);
+    let open = true;
+    const end = (): ContextItem | undefined => {
+      if (!open) return this.get(id);
+      open = false;
+      this.#streaming.delete(id);
+      if (!this.#summarizer) this.#pruneOnAdd();
+      return this.get(id);
+    };
+    const abort = (): boolean => {
+      if (!open) return false;
+      open = false;
+      this.#streaming.delete(id);
+      return this.remove(id);
+    };
+    return new ContextStream(this, id, end, abort);
   }
 
   /**
@@ -1143,14 +1304,20 @@ export class ContextGuard {
    * @param budget - New token budget and/or item limit.
    * @throws {@link InvalidBudgetError} for invalid values.
    */
-  setBudget(budget: { maxTokens?: number; maxItems?: number }): void {
+  setBudget(budget: { maxTokens?: number; maxItems?: number; maxOutputTokens?: number }): void {
     if (budget.maxTokens !== undefined && (!Number.isFinite(budget.maxTokens) || budget.maxTokens <= 0)) {
       throw new InvalidBudgetError("maxTokens must be a positive finite number.");
     }
     if (budget.maxItems !== undefined && (!Number.isInteger(budget.maxItems) || budget.maxItems < 1)) {
       throw new InvalidBudgetError("maxItems must be a positive integer.");
     }
-    if (budget.maxTokens !== undefined) this.#maxTokens = budget.maxTokens;
+    const window = budget.maxTokens ?? this.#maxTokens + this.#reserve;
+    const reserve = budget.maxOutputTokens ?? this.#reserve;
+    if (!Number.isFinite(reserve) || reserve < 0 || reserve >= window) {
+      throw new InvalidBudgetError(`maxOutputTokens must be at least 0 and below maxTokens (${window}), got ${String(reserve)}.`);
+    }
+    this.#reserve = reserve;
+    this.#maxTokens = window - reserve;
     if (budget.maxItems !== undefined) this.#maxItems = budget.maxItems;
     if (!this.#summarizer) this.#pruneOnAdd();
   }
@@ -1358,9 +1525,17 @@ export class ContextGuard {
       const reason = trim.dropped[index]?.reason;
       return reason !== "expired" && reason !== "duplicate";
     });
+    // A rolling summarizer (createRollingSummarizer) folds the summaries the
+    // buffer already holds into the new one, so there is only ever one.
+    const folds = summarizable.length > 0 && (this.#summarizer as { foldsSummaries?: unknown }).foldsSummaries === true;
+    const summarizableIds = new Set(summarizable.map((item) => item.id));
+    const prior = folds
+      ? this.#items.filter((item) => item.meta.summary === true && !summarizableIds.has(item.id))
+      : [];
+    const inputs = [...prior, ...summarizable];
     const request: SummarizeRequest = {
-      items: summarizable,
-      tokens: summarizable.reduce((sum, item) => sum + item.tokens, 0),
+      items: inputs,
+      tokens: inputs.reduce((sum, item) => sum + item.tokens, 0),
       budget: this.#maxTokens,
       goal: this.#goal,
     };
@@ -1376,17 +1551,28 @@ export class ContextGuard {
     const replaced = trim.dropped.map((record) =>
       summarizedIds.has(record.id) ? { ...record, reason: "replaced-by-summary" as const } : record,
     );
-    this.#applyDrops(trim.droppedItems, replaced);
+    const priorRecords: EvictionRecord[] = prior.map((item) => ({
+      id: item.id,
+      kind: item.kind,
+      label: itemLabel(item),
+      tokens: item.tokens,
+      score: 0,
+      parts: {},
+      reason: "replaced-by-summary",
+      origin: "compact",
+      detail: "folded into the next rolling summary",
+    }));
+    this.#applyDrops([...trim.droppedItems, ...prior], [...replaced, ...priorRecords]);
     const summaryItem = this.#insertSummary(accepted.content, accepted.pinned, {
       ...accepted.meta,
       summary: true,
-      replacedItems: summarizable.length,
+      replacedItems: inputs.length,
       replacedTokens: request.tokens,
     });
     const record: SummaryRecord = {
       id: summaryItem.id,
       tokens: summaryItem.tokens,
-      replaced: summarizable.length,
+      replaced: inputs.length,
       replacedTokens: request.tokens,
     };
     this.#summaries.push(record);
@@ -1602,6 +1788,7 @@ export class ContextGuard {
       maxTokens: this.#maxTokens,
       maxItems: this.#maxItems,
       kindBudgets: this.#kindBudgets,
+      sectionBudgets: this.#sectionBudgets,
       isProtected: (item) => this.#isProtected(item),
       now: ctx.wallClock ?? this.#wallClock(),
       explain: (item) => this.#explain(item, ctx),
@@ -1617,7 +1804,7 @@ export class ContextGuard {
    */
   #mayNeedTrim(): boolean {
     if (this.#isOverBudget()) return true;
-    if (Object.keys(this.#kindBudgets).length > 0) return true;
+    if (Object.keys(this.#kindBudgets).length > 0 || Object.keys(this.#sectionBudgets).length > 0) return true;
     return this.#ensureIndex().expiring > 0;
   }
 
@@ -1720,7 +1907,11 @@ export class ContextGuard {
     const state = typeof snapshot === "string" ? parseState(snapshot) : migrateState(snapshot);
     const { maxTokens, maxItems } = state.options;
     if (!Number.isFinite(maxTokens) || maxTokens <= 0) throw new InvalidBudgetError("Snapshot has an invalid maxTokens.");
-    this.#maxTokens = maxTokens;
+    const reserve = state.options.maxOutputTokens ?? 0;
+    this.#reserve = reserve > 0 && reserve < maxTokens ? reserve : 0;
+    this.#maxTokens = maxTokens - this.#reserve;
+    if (state.options.sectionBudgets) this.#sectionBudgets = resolveSectionBudgets(state.options.sectionBudgets);
+    this.#streaming.clear();
     this.#maxItems = maxItems ?? Number.POSITIVE_INFINITY;
     this.#goal = state.options.goal;
     this.#importance = state.options.importance;
@@ -1735,7 +1926,9 @@ export class ContextGuard {
       version: STATE_VERSION,
       createdAt: this.#createdAt,
       options: {
-        maxTokens: this.#maxTokens,
+        maxTokens: this.#maxTokens + this.#reserve,
+        ...(this.#reserve > 0 ? { maxOutputTokens: this.#reserve } : {}),
+        ...(Object.keys(this.#sectionBudgets).length > 0 ? { sectionBudgets: { ...this.#sectionBudgets } } : {}),
         maxItems: Number.isFinite(this.#maxItems) ? this.#maxItems : null,
         strategy: this.#strategy.name,
         model: this.#model,
@@ -1768,4 +1961,84 @@ export function deserialize(input: unknown, overrides: Partial<ContextGuardOptio
 }
 
 /** Item kind helpers used by reports and tests. */
+/**
+ * Handle for an item being streamed into a guard; see
+ * {@link ContextGuard.stream}.
+ */
+export class ContextStream {
+  /** Id of the streamed item. */
+  readonly id: string;
+  readonly #guard: ContextGuard;
+  readonly #end: () => ContextItem | undefined;
+  readonly #abort: () => boolean;
+  #closed = false;
+
+  /** @internal */
+  constructor(guard: ContextGuard, id: string, end: () => ContextItem | undefined, abort: () => boolean) {
+    this.#guard = guard;
+    this.id = id;
+    this.#end = end;
+    this.#abort = abort;
+  }
+
+  /** True until {@link ContextStream.end} or {@link ContextStream.abort} is called. */
+  get open(): boolean {
+    return !this.#closed && this.#guard.get(this.id) !== undefined;
+  }
+
+  /** The item as it is now, or `undefined` once it left the buffer. */
+  get item(): ContextItem | undefined {
+    return this.#guard.get(this.id);
+  }
+
+  /** Current token estimate of the item (0 once it left the buffer). */
+  get tokens(): number {
+    return this.item?.tokens ?? 0;
+  }
+
+  /**
+   * Append a chunk. Strings and `Uint8Array`s are accepted; bytes are decoded
+   * as UTF-8 with a streaming decoder, so a character split across chunks is
+   * never mangled.
+   *
+   * @returns The updated item, or `undefined` when the stream is closed.
+   */
+  append(chunk: string | Uint8Array): ContextItem | undefined {
+    if (this.#closed) return undefined;
+    const text = typeof chunk === "string" ? chunk : this.#decoder.decode(chunk, { stream: true });
+    return text.length > 0 ? this.#guard.appendText(this.id, text) : this.item;
+  }
+
+  readonly #decoder = new TextDecoder();
+
+  /** Close the stream; the item becomes evictable and the guard trims. */
+  end(): ContextItem | undefined {
+    if (this.#closed) return this.item;
+    const tail = this.#decoder.decode();
+    if (tail.length > 0) this.#guard.appendText(this.id, tail);
+    this.#closed = true;
+    return this.#end();
+  }
+
+  /** Close the stream and remove the item (recorded as a `manual` drop). */
+  abort(): boolean {
+    if (this.#closed) return false;
+    this.#closed = true;
+    return this.#abort();
+  }
+
+  /**
+   * Append every chunk of an (async) iterable, then end the stream. On an
+   * error the stream is ended with what arrived and the error is rethrown.
+   */
+  async consume(source: AsyncIterable<string | Uint8Array> | Iterable<string | Uint8Array>): Promise<ContextItem | undefined> {
+    try {
+      for await (const chunk of source as AsyncIterable<string | Uint8Array>) this.append(chunk);
+    } finally {
+      this.end();
+    }
+    return this.item;
+  }
+}
+
 export const ITEM_KIND_ORDER: readonly ItemKind[] = Object.freeze(["message", "file", "tool-result", "plan-step", "image"]);

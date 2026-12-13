@@ -80,3 +80,63 @@ export async function callSummarizer(
     if (timer !== undefined) clearTimeout(timer);
   }
 }
+
+/** Input of the callback given to {@link createRollingSummarizer}. */
+export interface RollingSummaryInput {
+  /** Text of the previous rolling summary, when one was among the items. */
+  readonly previous?: string;
+  /** Summary level of the previous summary (0 when there is none). */
+  readonly level: number;
+  /** Items to fold in (previous summaries removed). */
+  readonly items: readonly ContextItem[];
+  /** Task goal. */
+  readonly goal: string;
+  /** Token budget of the guard. */
+  readonly budget: number;
+}
+
+/**
+ * Wrap a summary callback into a rolling (hierarchical) summarizer: when
+ * the items to summarize include an earlier summary, its text is passed as
+ * `previous` and the callback folds the new items into it, so the context
+ * keeps one summary that grows by levels instead of a pile of summaries.
+ * The result carries `meta.summaryLevel` and `meta.rolledItems`. The guard
+ * recognizes a rolling summarizer and passes the summaries it holds (pinned
+ * or not) back in on the next compaction.
+ *
+ * @example
+ * ```ts
+ * const summarizer = createRollingSummarizer(async ({ previous, items }) =>
+ *   llm(`Update this summary:\n${previous ?? "(none)"}\nwith:\n${items.map((i) => i.content).join("\n")}`));
+ * const guard = new ContextGuard({ maxTokens: 8000, summarizer });
+ * ```
+ */
+export function createRollingSummarizer(
+  summarize: (input: RollingSummaryInput) => Promise<string> | string,
+): Summarizer & { readonly foldsSummaries: true } {
+  if (typeof summarize !== "function") throw new TypeError("createRollingSummarizer needs a function.");
+  const summarizer: Summarizer = async (request) => {
+    const previous: string[] = [];
+    let level = 0;
+    let rolled = 0;
+    const items = request.items.filter((item) => {
+      if (item.meta.summary !== true) return true;
+      previous.push(item.content.replace(/^Conversation summary:\n/, ""));
+      const itemLevel = typeof item.meta.summaryLevel === "number" ? item.meta.summaryLevel : 1;
+      level = Math.max(level, itemLevel);
+      rolled += typeof item.meta.rolledItems === "number" ? item.meta.rolledItems : (typeof item.meta.replacedItems === "number" ? item.meta.replacedItems : 0);
+      return false;
+    });
+    const content = await summarize({
+      ...(previous.length > 0 ? { previous: previous.join("\n") } : {}),
+      level,
+      items,
+      goal: request.goal,
+      budget: request.budget,
+    });
+    return { content, meta: { summaryLevel: level + 1, rolledItems: rolled + items.length } };
+  };
+  // Tells the guard to pass the summaries it already holds back in, so they
+  // are folded into the new one instead of piling up.
+  return Object.assign(summarizer, { foldsSummaries: true as const });
+}

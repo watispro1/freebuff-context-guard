@@ -16,6 +16,8 @@ export function describeReason(reason: EvictionReason): string {
       return "it ranked lowest while the buffer held too many items";
     case "kind-budget":
       return "its kind was over its sub-budget";
+    case "section-budget":
+      return "its section was over its sub-budget";
     case "expired":
       return "its TTL expired";
     case "duplicate":

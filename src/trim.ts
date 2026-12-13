@@ -18,6 +18,8 @@ export interface TrimInput {
   readonly maxItems: number;
   /** Per-kind token sub-budgets. */
   readonly kindBudgets: Readonly<Partial<Record<ItemKind, number>>>;
+  /** Per-section token sub-budgets, keyed by `item.section`. */
+  readonly sectionBudgets?: Readonly<Record<string, number>>;
   /** True for items that are never dropped. */
   readonly isProtected: (item: ContextItem) => boolean;
   /** Wall-clock time used for expiry. */
@@ -155,7 +157,8 @@ class KeptIds implements ReadonlySet<string> {
  *
  * Order of the passes:
  * 1. Expired items go (`expired`).
- * 2. Each kind over its sub-budget drops its worst items (`kind-budget`).
+ * 2. Each kind over its sub-budget drops its worst items (`kind-budget`),
+ *    then each section over its sub-budget (`section-budget`).
  * 3. An item larger than the room left after protected items can never fit;
  *    it goes first, so it cannot push every other item out (`token-budget`).
  * 4. The worst items go until both global limits hold (`token-budget`, then
@@ -170,8 +173,11 @@ export function planTrim(input: TrimInput): TrimPlan {
   const kindBudgets = Object.entries(input.kindBudgets).filter(
     (entry): entry is [ItemKind, number] => typeof entry[1] === "number" && Number.isFinite(entry[1]),
   );
+  const sectionBudgets = Object.entries(input.sectionBudgets ?? {}).filter(
+    (entry): entry is [string, number] => typeof entry[1] === "number" && Number.isFinite(entry[1]),
+  );
   const hasExpiry = items.some((item) => item.expiresAt !== undefined);
-  if (!hasExpiry && kindBudgets.length === 0 && input.totalTokens <= maxTokens && items.length <= maxItems) {
+  if (!hasExpiry && kindBudgets.length === 0 && sectionBudgets.length === 0 && input.totalTokens <= maxTokens && items.length <= maxItems) {
     return { keptIds: new KeptIds(items, new Set()), droppedItems: [], dropped: [] };
   }
 
@@ -201,6 +207,14 @@ export function planTrim(input: TrimInput): TrimPlan {
   // Per-kind totals, only for kinds with a sub-budget, kept current by drop()
   // and backfill so no pass rescans the items.
   const kindUsed = new Map<ItemKind, number>();
+  const sectionUsed = new Map<string, number>();
+  for (const [section] of sectionBudgets) sectionUsed.set(section, 0);
+  if (sectionUsed.size > 0) {
+    for (const item of items) {
+      const used = item.section !== undefined ? sectionUsed.get(item.section) : undefined;
+      if (used !== undefined) sectionUsed.set(item.section!, used + item.tokens);
+    }
+  }
   for (const [kind] of kindBudgets) kindUsed.set(kind, 0);
   if (kindUsed.size > 0) {
     for (const item of items) {
@@ -215,6 +229,9 @@ export function planTrim(input: TrimInput): TrimPlan {
     usedTokens -= item.tokens;
     usedCount -= 1;
     if (kindUsed.has(item.kind)) kindUsed.set(item.kind, kindUsed.get(item.kind)! - item.tokens);
+    if (item.section !== undefined && sectionUsed.has(item.section)) {
+      sectionUsed.set(item.section, sectionUsed.get(item.section)! - item.tokens);
+    }
     droppedItems.push(item);
     dropped.push({
       id: item.id,
@@ -262,6 +279,15 @@ export function planTrim(input: TrimInput): TrimPlan {
     }
   }
 
+  // 2b. Section sub-budgets.
+  for (const [section, budget] of sectionBudgets) {
+    if ((sectionUsed.get(section) ?? 0) <= budget) continue;
+    for (const entry of keptCandidates((item) => item.section === section)) {
+      if ((sectionUsed.get(section) ?? 0) <= budget) break;
+      drop(entry.item, "section-budget", `section "${section}" uses more than its ${budget}-token sub-budget`);
+    }
+  }
+
   // 3. Items that can never fit.
   if (usedTokens > maxTokens) {
     const protectedTokens = items.reduce(
@@ -289,6 +315,7 @@ export function planTrim(input: TrimInput): TrimPlan {
   // 5. Backfill, best first.
   if (input.backfill !== false && globalDrops.length > 1) {
     const budgetFor = new Map(kindBudgets);
+    const sectionBudgetFor = new Map(sectionBudgets);
     const restored = new Set<string>();
     let smallest = Number.POSITIVE_INFINITY;
     for (const item of globalDrops) if (item.tokens < smallest) smallest = item.tokens;
@@ -299,11 +326,16 @@ export function planTrim(input: TrimInput): TrimPlan {
       if (usedTokens + item.tokens > maxTokens) continue;
       const kindBudget = budgetFor.get(item.kind);
       if (kindBudget !== undefined && (kindUsed.get(item.kind) ?? 0) + item.tokens > kindBudget) continue;
+      const sectionBudget = item.section !== undefined ? sectionBudgetFor.get(item.section) : undefined;
+      if (sectionBudget !== undefined && (sectionUsed.get(item.section!) ?? 0) + item.tokens > sectionBudget) continue;
       restored.add(item.id);
       kept.add(item);
       usedTokens += item.tokens;
       usedCount += 1;
       if (kindUsed.has(item.kind)) kindUsed.set(item.kind, kindUsed.get(item.kind)! + item.tokens);
+      if (item.section !== undefined && sectionUsed.has(item.section)) {
+        sectionUsed.set(item.section, sectionUsed.get(item.section)! + item.tokens);
+      }
     }
     if (restored.size > 0) {
       return {

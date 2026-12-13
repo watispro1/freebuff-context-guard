@@ -280,6 +280,7 @@ describe("priority and planning", () => {
       "token-budget": 0,
       "item-limit": 0,
       "kind-budget": 0,
+      "section-budget": 0,
       expired: 0,
       duplicate: 0,
       manual: 1,

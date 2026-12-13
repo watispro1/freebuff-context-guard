@@ -16,6 +16,7 @@ import {
   createBuiltInStrategies,
   createExtractiveSummarizer,
   planTrim,
+  InvalidBudgetError,
   type ContextItem,
   type ScoreContext,
 } from "../src/index.js";
@@ -43,7 +44,9 @@ type Op =
   | { op: "dedupe" }
   | { op: "tick"; ms: number }
   | { op: "compact" }
-  | { op: "tokenizer"; exact: boolean };
+  | { op: "tokenizer"; exact: boolean }
+  | { op: "sectioned"; section: string; content: string }
+  | { op: "stream"; chunks: string[]; abort: boolean };
 
 const opArb: fc.Arbitrary<Op> = fc.oneof(
   { weight: 5, arbitrary: fc.record({
@@ -65,6 +68,8 @@ const opArb: fc.Arbitrary<Op> = fc.oneof(
   { weight: 1, arbitrary: fc.record({ op: fc.constant("tick" as const), ms: fc.integer({ min: 0, max: 40 }) }) },
   { weight: 1, arbitrary: fc.constant({ op: "compact" as const }) },
   { weight: 1, arbitrary: fc.record({ op: fc.constant("tokenizer" as const), exact: fc.boolean() }) },
+  { weight: 2, arbitrary: fc.record({ op: fc.constant("sectioned" as const), section: fc.constantFrom("scratch", "repo"), content: text }) },
+  { weight: 1, arbitrary: fc.record({ op: fc.constant("stream" as const), chunks: fc.array(text, { maxLength: 5 }), abort: fc.boolean() }) },
 );
 
 const configArb = fc.record({
@@ -78,6 +83,8 @@ const configArb = fc.record({
   exact: fc.boolean(),
   maxItemTokens: fc.option(fc.integer({ min: 1, max: 30 }), { nil: undefined }),
   syncSummary: fc.boolean(),
+  reserve: fc.option(fc.integer({ min: 0, max: 100 }), { nil: undefined }),
+  sectionBudget: fc.option(fc.integer({ min: 0, max: 150 }), { nil: undefined }),
 });
 
 type Config = typeof configArb extends fc.Arbitrary<infer T> ? T : never;
@@ -91,6 +98,8 @@ function makeGuard(config: Config, clock: { now: number }): ContextGuard {
     offload: config.offload,
     ...(config.kindBudget !== undefined ? { kindBudgets: { "tool-result": config.kindBudget } } : {}),
     strategy: config.strategy,
+    ...(config.reserve !== undefined && config.reserve < config.maxTokens ? { maxOutputTokens: config.reserve } : {}),
+    ...(config.sectionBudget !== undefined ? { sectionBudgets: { scratch: config.sectionBudget } } : {}),
     ...(config.maxItemTokens !== undefined ? { maxItemTokens: config.maxItemTokens } : {}),
     ...(config.syncSummary ? { summarizer: createExtractiveSummarizer({ maxCharsPerItem: 40 }) } : {}),
     ...(config.exact ? { tokenizer: new CharEstimator() } : {}),
@@ -137,6 +146,11 @@ function apply(guard: ContextGuard, op: Op, clock: { now: number }): void {
       return;
     }
     case "budget":
+      // A window at or below the response reserve is rejected, not clamped.
+      if (op.maxTokens <= guard.options.maxOutputTokens) {
+        expect(() => guard.setBudget({ maxTokens: op.maxTokens })).toThrow(InvalidBudgetError);
+        return;
+      }
       guard.setBudget({ maxTokens: op.maxTokens });
       return;
     case "dedupe":
@@ -151,6 +165,16 @@ function apply(guard: ContextGuard, op: Op, clock: { now: number }): void {
     case "tokenizer":
       guard.setTokenizer(op.exact ? new CharEstimator() : "generic");
       return;
+    case "sectioned":
+      guard.addToolResult({ tool: "t", content: op.content, section: op.section });
+      return;
+    case "stream": {
+      const stream = guard.stream({ kind: "message", role: "assistant", content: "" });
+      for (const chunk of op.chunks) stream.append(chunk);
+      if (op.abort) stream.abort();
+      else stream.end();
+      return;
+    }
   }
 }
 
@@ -166,7 +190,9 @@ function checkInvariants(guard: ContextGuard, budgetHolds = true): void {
     expect(Number.isInteger(item.tokens) && item.tokens >= 0).toBe(true);
   }
   const stats = guard.stats();
-  const budget = guard.options.maxTokens;
+  expect(stats.streaming).toBe(0);
+  const budget = stats.budget;
+  expect(budget).toBe(guard.options.inputBudget);
   const maxItems = guard.options.maxItems;
   // Never over budget, unless protected items alone exceed it. With a
   // summarizer, adds defer trimming to compact(), so only the export holds it.

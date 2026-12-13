@@ -50,6 +50,10 @@ export interface SerializedGuardOptions {
   dedupe?: DedupeOptions;
   /** Per-kind sub-budgets, when set. */
   kindBudgets?: Partial<Record<ItemKind, number>>;
+  /** Tokens reserved for the response, when set. */
+  maxOutputTokens?: number;
+  /** Per-section sub-budgets, when set. */
+  sectionBudgets?: Record<string, number>;
 }
 
 /** Persisted guard state, schema version 1. */
@@ -87,6 +91,7 @@ const REASONS: ReadonlySet<EvictionReason> = new Set([
   "token-budget",
   "item-limit",
   "kind-budget",
+  "section-budget",
   "expired",
   "duplicate",
   "manual",
@@ -167,9 +172,11 @@ export function normalizePersistedItem(raw: unknown, index: number): ContextItem
   const meta = asMeta(raw.meta);
   const expiresAt = asNumber(raw.expiresAt);
   const addedAt = asNumber(raw.addedAt);
+  const section = typeof raw.section === "string" && raw.section.trim().length > 0 ? raw.section : undefined;
   const expiry = {
     ...(expiresAt !== undefined ? { expiresAt } : {}),
     ...(addedAt !== undefined ? { addedAt } : {}),
+    ...(section !== undefined ? { section } : {}),
   };
 
   switch (kind) {
@@ -291,6 +298,14 @@ function normalizeOptions(raw: Record<string, unknown>): SerializedGuardOptions 
     }
   }
   const dedupe = options.dedupe === true ? {} : isRecord(options.dedupe) ? (options.dedupe as DedupeOptions) : undefined;
+  const reserve = asNumber(options.maxOutputTokens);
+  const sectionBudgets: Record<string, number> = {};
+  if (isRecord(options.sectionBudgets)) {
+    for (const [section, value] of Object.entries(options.sectionBudgets)) {
+      const budget = asNumber(value);
+      if (section.trim().length > 0 && budget !== undefined && budget >= 0) sectionBudgets[section] = budget;
+    }
+  }
   return {
     maxTokens,
     maxItems,
@@ -308,6 +323,8 @@ function normalizeOptions(raw: Record<string, unknown>): SerializedGuardOptions 
     ...(options.protectSystem === true ? { protectSystem: true } : {}),
     ...(dedupe !== undefined ? { dedupe } : {}),
     ...(Object.keys(kindBudgets).length > 0 ? { kindBudgets } : {}),
+    ...(reserve !== undefined && reserve > 0 && reserve < maxTokens ? { maxOutputTokens: reserve } : {}),
+    ...(Object.keys(sectionBudgets).length > 0 ? { sectionBudgets } : {}),
   };
 }
 
@@ -426,6 +443,11 @@ export function stateToGuardOptions(
     ...(state.options.protectSystem ? { protectSystem: true } : {}),
     ...(state.options.dedupe ? { dedupe: state.options.dedupe } : {}),
     ...(state.options.kindBudgets ? { kindBudgets: state.options.kindBudgets } : {}),
+    // A persisted response reserve is kept unless an overriding budget is too small for it.
+    ...(state.options.maxOutputTokens !== undefined && state.options.maxOutputTokens < (overrides.maxTokens ?? state.options.maxTokens)
+      ? { maxOutputTokens: state.options.maxOutputTokens }
+      : {}),
+    ...(state.options.sectionBudgets ? { sectionBudgets: state.options.sectionBudgets } : {}),
     ...overrides,
   };
 }
