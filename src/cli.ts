@@ -21,15 +21,19 @@ import { parseDeviceStream } from "./device.js";
 import { normalizePath } from "./scoring/utils.js";
 import { formatPromptText } from "./format.js";
 import { CONFIG_FILE_NAMES, parseConfig, type GuardConfig } from "./config.js";
+import { MODEL_PRESETS, BUDGET_PRESETS, parseTokenCount, resolveModelPreset } from "./models.js";
+import { fitMessages, type ChatFormat } from "./messages.js";
 
 /** CLI version, matched to `package.json`. */
 export const CLI_VERSION = "0.5.0";
 
 /** CLI commands. `trim` is the default. */
-export type CliCommand = "trim" | "inspect" | "doctor" | "help";
+export type CliCommand = "trim" | "inspect" | "fit" | "bench" | "models" | "completion" | "doctor" | "help";
 
 /** Commands accepted as the first positional argument. */
-export const CLI_COMMANDS: readonly CliCommand[] = Object.freeze(["trim", "inspect", "doctor", "help"]);
+export const CLI_COMMANDS: readonly CliCommand[] = Object.freeze([
+  "trim", "inspect", "fit", "bench", "models", "completion", "doctor", "help",
+]);
 
 /** Exit codes used by the CLI. */
 export const EXIT_CODES = Object.freeze({
@@ -85,6 +89,22 @@ export interface CliOptions {
   goal?: string;
   /** Model family. */
   model?: ModelFamily;
+  /** Model preset id given with `--model` (for example `gpt-4o`). */
+  modelPreset?: string;
+  /** Tokens reserved for the response. */
+  maxOutputTokens?: number;
+  /** `fit`: message format. */
+  chat?: ChatFormat | "auto";
+  /** `fit`: protect the last N message groups. */
+  keepLast?: number;
+  /** `fit`: protect the first user message. */
+  keepFirstUser?: boolean;
+  /** `fit`: print the full result instead of the fitted messages. */
+  report?: boolean;
+  /** `bench`: items per run. */
+  benchItems?: number;
+  /** `completion`: shell. */
+  shell?: string;
   /** Output format. */
   out: "json" | "text";
   /** Save guard state to this file. */
@@ -110,11 +130,16 @@ const USAGE = `fcg ${CLI_VERSION} - budget-bounded context for AI coding agents
 Usage
   fcg [trim] [options] [file]     Trim a transcript to a budget (default)
   fcg inspect [options] [file]    Show what a trim would keep and drop, and why
+  fcg fit [options] [file]        Fit an OpenAI/Anthropic message array (JSON in, JSON out)
+  fcg bench [--items n]           Measure add/export/fit speed on this machine
+  fcg models                      List model presets and budget shorthands
+  fcg completion <bash|zsh|fish>  Print a shell completion script
   fcg doctor [options]            Check Node.js, the config file and the estimator
   fcg help [command]              Show help for a command
 
-  cat trace.jsonl | fcg --strategy composite --tokens 4000
-  fcg inspect --tokens 2000 --json trace.jsonl
+  cat trace.jsonl | fcg --strategy composite --budget 8k
+  cat messages.json | fcg fit --model gpt-4o --max-output 4000 > fitted.json
+  fcg inspect --budget 2000 --json trace.jsonl
   fcg --config .fcgrc trace.json
 `;
 
@@ -134,8 +159,12 @@ Options
   -i, --input <file>       Read the transcript from a file (default: stdin)
   -f, --format <fmt>       json | jsonl | auto | device  (default: auto)
   -s, --strategy <name>    recency-role | importance | semantic | composite |
-                           priority | ttl
+                           priority | ttl | relevance
       --tokens <n>         Token budget               (default: 4000)
+      --budget <n>         Same as --tokens; accepts 8000, 128k, 1m or a
+                           preset name (4k 8k 16k 32k 64k 128k 200k 1m)
+      --max-output <n>     Reserve n tokens for the response (input budget
+                           = budget - n); alias --reserve
       --max-items <n>      Maximum exported items     (default: unlimited)
       --max-item-tokens <n>  Cut file and tool content to n tokens
       --kind-budget <k=n>  Token sub-budget per kind, e.g. tool-result=1500
@@ -150,7 +179,11 @@ Options
       --term <word>        Pin items that match a term (repeatable)
       --pin-priority <n>   Priority to set on pinned items
       --goal <text>        Goal string for semantic scoring
-      --model <family>     gpt | claude | deepseek | llama | gemini |
+      --model <name>       A model id with a preset (gpt-4o, claude-sonnet-4,
+                           gemini-2.5-pro, ... see fcg models): sets the
+                           budget to its context window, reserves its output
+                           limit and picks its token family. Or a family:
+                           gpt | claude | deepseek | llama | gemini |
                            mistral | qwen | generic
   -o, --out <fmt>          json | text                (default: text)
       --json               Same as --out json; errors are JSON on stderr too
@@ -200,6 +233,54 @@ score, then the buffer statistics. Nothing is trimmed and --save is ignored.
 With --json, prints { stats, plan, explain }.
 
 ${COMMON_OPTIONS}`,
+  fit: `fcg fit - fit a chat message array into a budget
+
+Usage
+  fcg fit [options] [file]
+
+Reads a JSON array of OpenAI Chat Completions or Anthropic Messages messages
+(or a request object with "messages", and "system" for Anthropic) and prints
+the same JSON with the messages that do not fit removed. Messages are never
+rewritten. A tool call and its results stay or go together. System messages
+and the last message group are always kept.
+
+Options
+      --budget <n>, --tokens <n>   Context window (default: the --model preset, else 4000)
+      --model <name>               Preset (gpt-4o, claude-sonnet-4, ...) or family
+      --max-output <n>             Tokens reserved for the response
+      --chat <fmt>                 openai | anthropic | auto  (default: auto)
+      --keep-last <n>              Always keep the last n groups (default: 1)
+      --keep-first-user            Always keep the first user message
+  -s, --strategy <name>            Scoring strategy (default: recency-role)
+      --goal <text>                Goal for relevance/importance strategies
+      --report                     Print { messages, dropped, tokens, ... }
+      --explain                    Token accounting on stderr
+      --strict                     Exit 3 when kept messages exceed the budget
+      --pretty                     Indent JSON
+`,
+  bench: `fcg bench - measure speed on this machine
+
+Usage
+  fcg bench [--items n] [--json]
+
+Times add (with eviction), export and fit on synthetic data at n items
+(default 10000). No dependencies; numbers are indicative.
+`,
+  models: `fcg models - list model presets
+
+Usage
+  fcg models [--json]
+
+Prints the static preset table (context window, output limit, token family)
+and the budget shorthands accepted by --budget.
+`,
+  completion: `fcg completion - print a shell completion script
+
+Usage
+  fcg completion bash >> ~/.bashrc
+  fcg completion zsh  > "\${fpath[1]}/_fcg"
+  fcg completion fish > ~/.config/fish/completions/fcg.fish
+`,
   doctor: `fcg doctor - check the environment
 
 Usage
@@ -211,7 +292,7 @@ token estimator self-test. Exits 1 when a check fails.
   help: `fcg help - show help
 
 Usage
-  fcg help [trim | inspect | doctor]
+  fcg help [trim | inspect | fit | bench | models | completion | doctor]
 `,
 });
 
@@ -229,7 +310,8 @@ const KINDS: readonly ItemKind[] = ["message", "file", "tool-result", "plan-step
 const VALUE_FLAGS: ReadonlySet<string> = new Set([
   "-i", "--input", "-c", "--config", "-f", "--format", "-s", "--strategy", "--tokens", "--max-items",
   "--max-item-tokens", "--kind-budget", "--offload", "--pin", "--pin-symbol", "--term", "--pin-priority",
-  "--goal", "--model", "-o", "--out", "--save", "--load",
+  "--goal", "--model", "-o", "--out", "--save", "--load", "--budget", "--max-output", "--reserve", "--chat",
+  "--keep-last", "--items",
 ]);
 
 /** Split `--flag=value` into two arguments for flags that take a value. */
@@ -276,6 +358,14 @@ function parseInteger(value: string, flag: string): number {
     throw new CliUsageError(`Flag ${flag} needs an integer, got "${value}".`);
   }
   return parsed;
+}
+
+function parseBudget(value: string, flag: string): number {
+  try {
+    return parseTokenCount(value);
+  } catch {
+    throw new CliUsageError(`Flag ${flag} needs a positive integer token count such as 8000, 128k or 1m, got "${value}".`);
+  }
 }
 
 function parseKindBudget(value: string, flag: string): [ItemKind, number] {
@@ -395,7 +485,8 @@ export function parseArgs(argv: readonly string[], base: Partial<CliOptions> = {
         i += 1;
         break;
       case "--tokens":
-        options.tokens = parsePositiveInt(needValue(args, i, arg), arg);
+      case "--budget":
+        options.tokens = parseBudget(needValue(args, i, arg), arg);
         i += 1;
         break;
       case "--max-items":
@@ -447,13 +538,56 @@ export function parseArgs(argv: readonly string[], base: Partial<CliOptions> = {
         break;
       case "--model": {
         const value = needValue(args, i, arg);
-        if (!MODEL_FAMILIES.includes(value as ModelFamily)) {
-          throw new CliUsageError(`Unknown model family "${value}". Use ${MODEL_FAMILIES.join(", ")}.`);
+        if (MODEL_FAMILIES.includes(value as ModelFamily)) {
+          options.model = value as ModelFamily;
+          options.modelPreset = undefined;
+        } else {
+          const preset = resolveModelPreset(value);
+          if (!preset) {
+            throw new CliUsageError(
+              `Unknown model "${value}". Use a preset (fcg models) or a family: ${MODEL_FAMILIES.join(", ")}.`,
+            );
+          }
+          options.model = preset.family;
+          options.modelPreset = preset.name;
         }
-        options.model = value as ModelFamily;
         i += 1;
         break;
       }
+      case "--max-output":
+      case "--reserve": {
+        const value = needValue(args, i, arg);
+        options.maxOutputTokens = value.trim() === "0" ? 0 : parseBudget(value, arg);
+        i += 1;
+        break;
+      }
+      case "--chat": {
+        const value = needValue(args, i, arg);
+        if (value !== "openai" && value !== "anthropic" && value !== "auto") {
+          throw new CliUsageError(`Unknown chat format "${value}". Use openai, anthropic or auto.`);
+        }
+        options.chat = value;
+        i += 1;
+        break;
+      }
+      case "--keep-last": {
+        const value = needValue(args, i, arg);
+        const parsed = Number(value);
+        if (!Number.isInteger(parsed) || parsed < 0) throw new CliUsageError(`Flag ${arg} needs a non-negative integer, got "${value}".`);
+        options.keepLast = parsed;
+        i += 1;
+        break;
+      }
+      case "--keep-first-user":
+        options.keepFirstUser = true;
+        break;
+      case "--report":
+        options.report = true;
+        break;
+      case "--items":
+        options.benchItems = parsePositiveInt(needValue(args, i, arg), arg);
+        i += 1;
+        break;
       case "-o":
       case "--out": {
         const value = needValue(args, i, arg);
@@ -481,6 +615,11 @@ export function parseArgs(argv: readonly string[], base: Partial<CliOptions> = {
         if (!sawPositional && CLI_COMMANDS.includes(arg as CliCommand)) {
           sawPositional = true;
           options.command = arg as CliCommand;
+          break;
+        }
+        if (options.command === "completion" && options.shell === undefined) {
+          if (!["bash", "zsh", "fish"].includes(arg)) throw new CliUsageError(`Unknown shell "${arg}". Use bash, zsh or fish.`);
+          options.shell = arg;
           break;
         }
         if (options.command === "help" && options.helpTopic === undefined) {
@@ -636,13 +775,28 @@ async function readInput(options: CliOptions): Promise<string> {
   throw new CliUsageError("No input. Pass a file, pipe JSON to stdin, or use --help.");
 }
 
+/**
+ * Budget and response reserve from --tokens/--budget, --model and
+ * --max-output. A model preset supplies the window and the reserve unless
+ * a budget is given explicitly.
+ */
+function budgetSettings(options: CliOptions): { maxTokens?: number; maxOutputTokens?: number } {
+  const preset = options.modelPreset !== undefined ? MODEL_PRESETS[options.modelPreset] : undefined;
+  const maxTokens = options.tokens ?? preset?.contextWindow;
+  const maxOutputTokens = options.maxOutputTokens ?? (options.tokens === undefined ? preset?.maxOutputTokens : undefined);
+  return {
+    ...(maxTokens !== undefined ? { maxTokens } : {}),
+    ...(maxOutputTokens !== undefined && maxOutputTokens > 0 ? { maxOutputTokens } : {}),
+  };
+}
+
 /** Build a guard from the options and ingest the transcript. */
 async function buildGuard(options: CliOptions, text: string): Promise<ContextGuard> {
   // Ingest first, pin second, trim at export: pins must not be lost to
   // add-time pruning when the budget is tight.
   const settings: Partial<ContextGuardOptions> = { deferTrim: true };
   if (options.strategy) settings.strategy = options.strategy;
-  if (options.tokens !== undefined) settings.maxTokens = options.tokens;
+  Object.assign(settings, budgetSettings(options));
   if (options.maxItems !== undefined) settings.maxItems = options.maxItems;
   if (options.goal !== undefined) settings.goal = options.goal;
   if (options.model) settings.model = options.model;
@@ -694,6 +848,16 @@ function pad(value: string, width: number): string {
   return value.length >= width ? value : value + " ".repeat(width - value.length);
 }
 
+function bar(fraction: number, width = 24): string {
+  const clamped = Math.max(0, Math.min(1, Number.isFinite(fraction) ? fraction : 0));
+  const filled = Math.round(clamped * width);
+  return `[${"#".repeat(filled)}${".".repeat(width - filled)}]`;
+}
+
+function truncate(value: string, width: number): string {
+  return value.length <= width ? value : `${value.slice(0, Math.max(0, width - 1))}…`;
+}
+
 /** `fcg inspect`: the plan and the stats, nothing trimmed. */
 function runInspect(guard: ContextGuard, options: CliOptions): number {
   const plan = guard.explainBudget();
@@ -703,32 +867,234 @@ function runInspect(guard: ContextGuard, options: CliOptions): number {
     const payload = { format: "inspect", stats, plan, explain: guard.explain() };
     process.stdout.write(`${JSON.stringify(payload, (_, value) => (value === Infinity ? null : value), options.pretty ? 2 : 0)}\n`);
   } else {
+    const width = Math.max(60, Math.min(160, process.stdout.columns ?? 100));
     const lines = plan.items.map((decision) => {
       const why = decision.decision === "drop" ? decision.reason : decision.protected ? "protected" : "fits";
-      return [
+      const row = [
         pad(decision.decision === "drop" ? "DROP" : "keep", 5),
-        pad(why, 20),
+        pad(why, 15),
         pad(String(decision.tokens), 7),
         pad(String(decision.priority), 5),
         pad(decision.score.toFixed(3), 7),
         decision.label,
         decision.detail ? ` (${decision.detail})` : "",
       ].join("");
+      return truncate(row, width);
     });
-    const header = `${pad("", 5)}${pad("reason", 20)}${pad("tokens", 7)}${pad("prio", 5)}${pad("score", 7)}item`;
-    const byKind = Object.entries(stats.byKind)
-      .filter(([, value]) => value.items > 0)
-      .map(([kind, value]) => `${kind} ${value.items}/${value.tokens}t`)
-      .join(", ");
-    process.stdout.write(
-      `${[header, ...lines].join("\n")}\n\n` +
-        `would keep ${plan.keep.length}/${plan.items.length} items, ${plan.tokens.used}/${plan.tokens.budget} tokens ` +
-        `(${plan.tokens.pinned} pinned), drop ${plan.drop.length}\n` +
-        `held ${stats.items} items, ${stats.tokens} tokens; ${byKind || "empty"}; estimator ${stats.estimator}, strategy ${stats.strategy}\n`,
-    );
+    const header = `${pad("", 5)}${pad("reason", 15)}${pad("tokens", 7)}${pad("prio", 5)}${pad("score", 7)}item`;
+    const table = (entries: [string, { items: number; tokens: number }][]): string =>
+      entries
+        .filter(([, value]) => value.items > 0)
+        .map(([name, value]) => `  ${pad(name, 14)}${pad(String(value.items), 6)}${value.tokens}t`)
+        .join("\n");
+    const reasons = new Map<string, { count: number; tokens: number }>();
+    for (const decision of plan.items) {
+      if (decision.decision !== "drop") continue;
+      const entry = reasons.get(decision.reason) ?? { count: 0, tokens: 0 };
+      entry.count += 1;
+      entry.tokens += decision.tokens;
+      reasons.set(decision.reason, entry);
+    }
+    const utilization = plan.tokens.budget > 0 ? plan.tokens.used / plan.tokens.budget : 0;
+    const summary = [
+      `budget   ${bar(utilization)} ${plan.tokens.used}/${plan.tokens.budget} tokens (${(utilization * 100).toFixed(0)}%)` +
+        (stats.reserved > 0 ? `, ${stats.reserved} reserved for output` : ""),
+      `would keep ${plan.keep.length}/${plan.items.length} items, ${plan.tokens.used}/${plan.tokens.budget} tokens ` +
+        `(${plan.tokens.pinned} pinned), drop ${plan.drop.length}` +
+        (reasons.size > 0
+          ? ` (${[...reasons].map(([reason, value]) => `${reason} ${value.count}/${value.tokens}t`).join(", ")})`
+          : ""),
+      `held ${stats.items} items, ${stats.tokens} tokens; estimator ${stats.estimator}, strategy ${stats.strategy}`,
+      `by kind\n${table(Object.entries(stats.byKind)) || "  (empty)"}`,
+      ...(Object.keys(stats.bySection).length > 0 ? [`by section\n${table(Object.entries(stats.bySection))}`] : []),
+    ];
+    process.stdout.write(`${[header, ...lines].join("\n")}\n\n${summary.join("\n")}\n`);
   }
   if (overflow) process.stderr.write(`fcg: warning: pinned or protected items exceed the budget by ${plan.tokens.overflow} tokens\n`);
   return overflow && options.strict ? EXIT_CODES.overflow : EXIT_CODES.ok;
+}
+
+/** `fcg fit`: fit a chat message array, JSON in and JSON out. */
+function runFit(text: string, options: CliOptions): number {
+  let parsed: unknown;
+  try {
+    parsed = JSON.parse(text);
+  } catch (error) {
+    throw new CliUsageError(`fit expects JSON input (${error instanceof Error ? error.message : String(error)}).`);
+  }
+  const request = typeof parsed === "object" && parsed !== null && !Array.isArray(parsed) ? (parsed as Record<string, unknown>) : undefined;
+  const messages = Array.isArray(parsed) ? parsed : request && Array.isArray(request.messages) ? request.messages : undefined;
+  if (!messages) throw new CliUsageError('fit expects a JSON array of messages or an object with "messages".');
+  const budget = budgetSettings(options);
+  const result = fitMessages(messages as unknown[], {
+    maxTokens: budget.maxTokens ?? 4000,
+    ...(budget.maxOutputTokens !== undefined ? { maxOutputTokens: budget.maxOutputTokens } : {}),
+    ...(options.model ? { model: options.model } : {}),
+    ...(options.chat ? { format: options.chat } : {}),
+    ...(request && request.system !== undefined ? { system: request.system } : {}),
+    ...(options.keepLast !== undefined ? { keepLast: options.keepLast } : {}),
+    ...(options.keepFirstUser ? { keepFirstUser: true } : {}),
+    ...(options.strategy ? { strategy: options.strategy } : {}),
+    ...(options.goal !== undefined ? { goal: options.goal } : {}),
+    ...(options.pins.length + options.pinSymbols.length + options.terms.length > 0
+      ? { importance: { paths: options.pins, symbols: options.pinSymbols, terms: options.terms } }
+      : {}),
+  });
+  const output = options.report
+    ? result
+    : request
+      ? { ...request, messages: result.messages }
+      : result.messages;
+  process.stdout.write(`${JSON.stringify(output, null, options.pretty ? 2 : 0)}\n`);
+  for (const warning of result.warnings) process.stderr.write(`fcg: warning: ${warning}\n`);
+  if (options.explain) {
+    const { tokens } = result;
+    process.stderr.write(
+      `fcg: kept ${result.messages.length}/${messages.length} messages (${result.groups} groups, ${result.format}), ` +
+        `${tokens.used}/${tokens.budget} tokens` +
+        (tokens.reserved > 0 ? ` (+${tokens.reserved} reserved for output)` : "") +
+        `, dropped ${result.dropped.length} (${tokens.dropped} tokens)\n`,
+    );
+  }
+  return result.tokens.overflow > 0 && options.strict ? EXIT_CODES.overflow : EXIT_CODES.ok;
+}
+
+/** `fcg bench`: quick, dependency-free timings on synthetic data. */
+function runBench(options: CliOptions): number {
+  const n = options.benchItems ?? 10_000;
+  const words = ["auth", "token", "login", "button", "layout", "session", "retry", "cache"];
+  const line = (i: number): string => `${words[i % 8]} ${words[(i * 5) % 8]} step ${i}: value=${i * 13}`;
+  const time = (fn: () => void, minMs = 200): { ms: number; runs: number } => {
+    let runs = 0;
+    const start = performance.now();
+    let elapsed: number;
+    do {
+      fn();
+      runs += 1;
+      elapsed = performance.now() - start;
+    } while (elapsed < minMs && runs < 1_000_000);
+    return { ms: elapsed / runs, runs };
+  };
+  const filler = new ContextGuard({ maxTokens: 1e12, deferTrim: true });
+  const fillStart = performance.now();
+  for (let i = 0; i < n; i += 1) filler.addToolResult({ tool: "shell", content: line(i) });
+  const fillMs = performance.now() - fillStart;
+  const full = ContextGuard.fromState(filler.snapshot(), { maxTokens: filler.tokens, deferTrim: false });
+  let k = n;
+  const add = time(() => {
+    full.addToolResult({ tool: "shell", content: line(k++) });
+  });
+  const half = ContextGuard.fromState(filler.snapshot(), { maxTokens: Math.floor(filler.tokens / 2), deferTrim: true });
+  const exp = time(() => {
+    half.exportWithReport({ consumeEvictions: false });
+  });
+  const messages = Array.from({ length: Math.min(n, 5_000) }, (_, i) => ({ role: i % 2 ? "assistant" : "user", content: line(i) }));
+  const fit = time(() => {
+    fitMessages(messages, { maxTokens: 20_000 });
+  });
+  const rows = [
+    { task: `fill ${n} items (deferred)`, meanMs: fillMs / n, total: fillMs },
+    { task: `add with eviction at ${n} items`, meanMs: add.ms },
+    { task: `export plan at ${n} items`, meanMs: exp.ms },
+    { task: `fitMessages ${messages.length} messages`, meanMs: fit.ms },
+  ];
+  if (options.out === "json") {
+    process.stdout.write(`${JSON.stringify({ format: "bench", node: process.versions.node, items: n, rows }, null, options.pretty ? 2 : 0)}\n`);
+  } else {
+    process.stdout.write(`fcg bench (Node.js ${process.versions.node}, ${n} items)\n`);
+    for (const row of rows) {
+      const ops = row.meanMs > 0 ? Math.round(1000 / row.meanMs) : Infinity;
+      process.stdout.write(`  ${pad(row.task, 38)}${pad(`${row.meanMs.toFixed(4)} ms`, 14)}${ops} ops/s\n`);
+    }
+  }
+  return EXIT_CODES.ok;
+}
+
+/** `fcg models`: the preset table. */
+function runModels(options: CliOptions): number {
+  if (options.out === "json") {
+    process.stdout.write(`${JSON.stringify({ format: "models", models: MODEL_PRESETS, budgets: BUDGET_PRESETS }, null, options.pretty ? 2 : 0)}\n`);
+    return EXIT_CODES.ok;
+  }
+  process.stdout.write(`${pad("model", 20)}${pad("context", 11)}${pad("output", 9)}family\n`);
+  for (const [name, preset] of Object.entries(MODEL_PRESETS)) {
+    process.stdout.write(`${pad(name, 20)}${pad(String(preset.contextWindow), 11)}${pad(String(preset.maxOutputTokens), 9)}${preset.family}\n`);
+  }
+  process.stdout.write(`\nbudgets: ${Object.entries(BUDGET_PRESETS).map(([name, value]) => `${name}=${value}`).join(" ")}\n`);
+  process.stdout.write("Limits are static and approximate; pass --budget/--max-output for exact numbers.\n");
+  return EXIT_CODES.ok;
+}
+
+const FLAG_NAMES = [
+  "--input", "--format", "--strategy", "--tokens", "--budget", "--max-output", "--reserve", "--max-items", "--max-item-tokens",
+  "--kind-budget", "--offload", "--replace-files", "--dedupe", "--protect-system", "--pin", "--pin-symbol", "--term",
+  "--pin-priority", "--goal", "--model", "--out", "--json", "--pretty", "--explain", "--strict", "--save", "--load",
+  "--config", "--no-config", "--chat", "--keep-last", "--keep-first-user", "--report", "--items", "--help", "--version",
+];
+const STRATEGY_NAMES = ["recency-role", "importance", "semantic", "composite", "priority", "ttl", "relevance"];
+
+/** Shell completion script for `fcg`. */
+export function completionScript(shell: string): string {
+  const commands = CLI_COMMANDS.join(" ");
+  const flags = FLAG_NAMES.join(" ");
+  const strategies = STRATEGY_NAMES.join(" ");
+  const models = [...Object.keys(MODEL_PRESETS), ...MODEL_FAMILIES].join(" ");
+  const budgets = Object.keys(BUDGET_PRESETS).join(" ");
+  if (shell === "bash") {
+    return `# fcg bash completion
+_fcg() {
+  local cur prev
+  cur="\${COMP_WORDS[COMP_CWORD]}"
+  prev="\${COMP_WORDS[COMP_CWORD-1]}"
+  case "$prev" in
+    -s|--strategy) COMPREPLY=( $(compgen -W "${strategies}" -- "$cur") ); return ;;
+    --model) COMPREPLY=( $(compgen -W "${models}" -- "$cur") ); return ;;
+    --budget|--tokens) COMPREPLY=( $(compgen -W "${budgets}" -- "$cur") ); return ;;
+    --chat) COMPREPLY=( $(compgen -W "openai anthropic auto" -- "$cur") ); return ;;
+    -o|--out) COMPREPLY=( $(compgen -W "json text" -- "$cur") ); return ;;
+    -f|--format) COMPREPLY=( $(compgen -W "json jsonl auto device" -- "$cur") ); return ;;
+    completion) COMPREPLY=( $(compgen -W "bash zsh fish" -- "$cur") ); return ;;
+  esac
+  if [[ "$cur" == -* ]]; then COMPREPLY=( $(compgen -W "${flags}" -- "$cur") ); return; fi
+  if [[ $COMP_CWORD -eq 1 ]]; then COMPREPLY=( $(compgen -W "${commands}" -- "$cur") $(compgen -f -- "$cur") ); return; fi
+  COMPREPLY=( $(compgen -f -- "$cur") )
+}
+complete -F _fcg fcg
+`;
+  }
+  if (shell === "zsh") {
+    return `#compdef fcg
+# fcg zsh completion
+_fcg() {
+  local -a commands flags
+  commands=(${commands})
+  flags=(${flags})
+  case "$words[CURRENT-1]" in
+    -s|--strategy) compadd ${strategies}; return ;;
+    --model) compadd ${models}; return ;;
+    --budget|--tokens) compadd ${budgets}; return ;;
+    --chat) compadd openai anthropic auto; return ;;
+    -o|--out) compadd json text; return ;;
+    completion) compadd bash zsh fish; return ;;
+  esac
+  if [[ "$PREFIX" == -* ]]; then compadd -- $flags; return; fi
+  if (( CURRENT == 2 )); then compadd -- $commands; fi
+  _files
+}
+compdef _fcg fcg
+`;
+  }
+  const lines = [
+    "# fcg fish completion",
+    `complete -c fcg -f -n "__fish_use_subcommand" -a "${commands}"`,
+    ...FLAG_NAMES.map((flag) => `complete -c fcg -l ${flag.slice(2)}`),
+    `complete -c fcg -l strategy -s s -x -a "${strategies}"`,
+    `complete -c fcg -l model -x -a "${models}"`,
+    `complete -c fcg -l budget -x -a "${budgets}"`,
+    `complete -c fcg -l chat -x -a "openai anthropic auto"`,
+    `complete -c fcg -n "__fish_seen_subcommand_from completion" -x -a "bash zsh fish"`,
+  ];
+  return `${lines.join("\n")}\n`;
 }
 
 interface DoctorCheck {
@@ -802,7 +1168,7 @@ export async function run(argv: readonly string[]): Promise<number> {
     return exitCodeFor(error);
   }
   if (options.help) {
-    const topic = options.helpTopic ?? (options.command === "inspect" || options.command === "doctor" ? options.command : undefined);
+    const topic = options.helpTopic ?? (options.command !== "trim" && options.command !== "help" ? options.command : undefined);
     process.stdout.write(helpText(topic));
     return EXIT_CODES.ok;
   }
@@ -814,8 +1180,16 @@ export async function run(argv: readonly string[]): Promise<number> {
 
   try {
     if (options.command === "doctor") return await runDoctor(argv, options);
+    if (options.command === "models") return runModels(options);
+    if (options.command === "bench") return runBench(options);
+    if (options.command === "completion") {
+      if (!options.shell) throw new CliUsageError("Usage: fcg completion <bash|zsh|fish>.");
+      process.stdout.write(completionScript(options.shell));
+      return EXIT_CODES.ok;
+    }
 
     const text = await readInput(options);
+    if (options.command === "fit") return runFit(text, options);
     const guard = await buildGuard(options, text);
     if (options.command === "inspect") return runInspect(guard, options);
 
@@ -860,6 +1234,12 @@ function isEntryPoint(): boolean {
 }
 
 if (isEntryPoint()) {
+  // `fcg ... | head` closes the pipe early: stop quietly instead of crashing
+  // with an unhandled EPIPE.
+  process.stdout.on("error", (error: NodeJS.ErrnoException) => {
+    if (error.code === "EPIPE") process.exit(process.exitCode ?? EXIT_CODES.ok);
+    throw error;
+  });
   run(process.argv.slice(2))
     .then((code) => {
       process.exitCode = code;
