@@ -1,5 +1,7 @@
 # freebuff-context-guard
 
+**[API docs](https://watispro1.github.io/freebuff-context-guard/)** · [npm](https://www.npmjs.com/package/freebuff-context-guard) · [Changelog](CHANGELOG.md)
+
 Keep an AI agent's context inside the model's window.
 
 An agent keeps producing messages, file excerpts, tool results and plan steps,
@@ -214,8 +216,9 @@ A summary must be smaller than what it replaces.
 | Adapters | `toOpenAIMessages`, `toAnthropicPayload`, `toGeminiPayload`, `toMistralMessages`, `from*` readers, `parseTranscript` |
 | CLI | `run`, `parseArgs`, `EXIT_CODES` from `freebuff-context-guard/cli` |
 
-Every export has TSDoc. Generate the HTML reference with `npm run docs`
-(output in `docs/api/`). Runnable scripts are in [`examples/`](examples/), and
+Every export has TSDoc. The HTML reference is published at
+<https://watispro1.github.io/freebuff-context-guard/>; build it locally with
+`npm run docs` (output in `docs/api/`). Runnable scripts are in [`examples/`](https://github.com/watispro1/freebuff-context-guard/tree/main/examples), and
 [CHANGELOG.md](CHANGELOG.md) lists every change and compatibility note.
 
 ## Development
