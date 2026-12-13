@@ -7,12 +7,19 @@ import { clamp01 } from "./utils.js";
 
 /** Weight per role, plus weights for file excerpts and plan steps. */
 export interface RecencyRoleWeights {
+  /** Weight of system messages. */
   system?: number;
+  /** Weight of user messages. */
   user?: number;
+  /** Weight of assistant messages. */
   assistant?: number;
+  /** Weight of tool messages and tool results. */
   tool?: number;
+  /** Weight of file excerpts. */
   file?: number;
+  /** Weight of plan steps. */
   planStep?: number;
+  /** Weight of image items. */
   image?: number;
 }
 

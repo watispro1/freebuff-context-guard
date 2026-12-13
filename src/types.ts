@@ -31,6 +31,20 @@ export interface ItemBase {
   priority?: number;
   /** Free-form caller metadata (never interpreted by the library). */
   meta: Record<string, unknown>;
+  /**
+   * Wall-clock time (milliseconds since the epoch, from the guard's `clock`)
+   * after which the item is dropped with reason `expired`. Pinned and
+   * protected items are never dropped, even after they expire.
+   */
+  expiresAt?: number;
+  /** Wall-clock time the item was added, set when it has an expiry. */
+  addedAt?: number;
+  /**
+   * Named section (scope) the item belongs to, for example `"plan"`,
+   * `"repo-map"` or `"scratch"`. Sections can carry their own token budget
+   * (`sectionBudgets`) and be cleared together with `clearSection()`.
+   */
+  section?: string;
 }
 
 /** A chat message item: system, user, assistant or tool. */
@@ -124,6 +138,12 @@ export interface AddMessageInput {
   id?: string;
   /** Caller metadata. */
   meta?: Record<string, unknown>;
+  /** Drop the item this many milliseconds after it is added. */
+  ttlMs?: number;
+  /** Drop the item at this wall-clock time (ms since the epoch). Wins over `ttlMs`. */
+  expiresAt?: number;
+  /** Named section (scope) for the item. */
+  section?: string;
 }
 
 /** Accepted input for {@link ContextGuard.addFileChunk}. */
@@ -146,6 +166,12 @@ export interface AddFileChunkInput {
   id?: string;
   /** Caller metadata. */
   meta?: Record<string, unknown>;
+  /** Drop the item this many milliseconds after it is added. */
+  ttlMs?: number;
+  /** Drop the item at this wall-clock time (ms since the epoch). Wins over `ttlMs`. */
+  expiresAt?: number;
+  /** Named section (scope) for the item. */
+  section?: string;
 }
 
 /** Accepted input for {@link ContextGuard.addToolResult}. */
@@ -164,6 +190,12 @@ export interface AddToolResultInput {
   id?: string;
   /** Caller metadata. */
   meta?: Record<string, unknown>;
+  /** Drop the item this many milliseconds after it is added. */
+  ttlMs?: number;
+  /** Drop the item at this wall-clock time (ms since the epoch). Wins over `ttlMs`. */
+  expiresAt?: number;
+  /** Named section (scope) for the item. */
+  section?: string;
 }
 
 /** Accepted input for {@link ContextGuard.addImage}. */
@@ -184,6 +216,12 @@ export interface AddImageInput {
   id?: string;
   /** Caller metadata. */
   meta?: Record<string, unknown>;
+  /** Drop the item this many milliseconds after it is added. */
+  ttlMs?: number;
+  /** Drop the item at this wall-clock time (ms since the epoch). Wins over `ttlMs`. */
+  expiresAt?: number;
+  /** Named section (scope) for the item. */
+  section?: string;
 }
 
 /** Accepted input for {@link ContextGuard.addPlanStep}. */
@@ -202,6 +240,12 @@ export interface AddPlanStepInput {
   id?: string;
   /** Caller metadata. */
   meta?: Record<string, unknown>;
+  /** Drop the item this many milliseconds after it is added. */
+  ttlMs?: number;
+  /** Drop the item at this wall-clock time (ms since the epoch). Wins over `ttlMs`. */
+  expiresAt?: number;
+  /** Named section (scope) for the item. */
+  section?: string;
 }
 
 /** Options accepted by pin operations. */
@@ -212,11 +256,26 @@ export interface PinOptions {
 
 /** Union of all add inputs, used by {@link ContextGuard.add}. */
 export type AddItemInput =
-  | ({ kind: "message" } & AddMessageInput)
-  | ({ kind: "file" } & AddFileChunkInput)
-  | ({ kind: "tool-result" } & AddToolResultInput)
-  | ({ kind: "plan-step" } & AddPlanStepInput)
-  | ({ kind: "image" } & AddImageInput);
+  | ({
+      /** Item kind. */
+      kind: "message";
+    } & AddMessageInput)
+  | ({
+      /** Item kind. */
+      kind: "file";
+    } & AddFileChunkInput)
+  | ({
+      /** Item kind. */
+      kind: "tool-result";
+    } & AddToolResultInput)
+  | ({
+      /** Item kind. */
+      kind: "plan-step";
+    } & AddPlanStepInput)
+  | ({
+      /** Item kind. */
+      kind: "image";
+    } & AddImageInput);
 
 /** Model families with built-in heuristic token profiles. */
 export type ModelFamily =
@@ -252,14 +311,22 @@ export interface ImportanceSpec {
   terms?: readonly string[];
 }
 
-/** Weights for the `composite` strategy. The three values are normalized. */
+/**
+ * Weights for the `composite` strategy. The values are normalized, so only
+ * their ratios matter. `priority` and `ttl` default to `0`, which leaves the
+ * 0.4 scores unchanged.
+ */
 export interface CompositeWeights {
   /** Weight of the `recency-role` score. */
   recencyRole?: number;
   /** Weight of the `importance` score. */
   importance?: number;
-  /** Weight of the `semantic` score. */
+  /** Weight of the `semantic` (relevance) score. */
   semantic?: number;
+  /** Weight of the `priority` score. Default `0`. */
+  priority?: number;
+  /** Weight of the `ttl` (freshness) score. Default `0`. */
+  ttl?: number;
 }
 
 /** One named score value inside an explanation. */
@@ -284,6 +351,8 @@ export interface ScoreContext {
   readonly importance: ImportanceSpec;
   /** Strategy-specific options, passed through from the guard. */
   readonly config: Readonly<Record<string, unknown>>;
+  /** Wall-clock time of the scoring call (ms since the epoch), for TTL scoring. */
+  readonly wallClock?: number;
 }
 
 /**
@@ -340,10 +409,27 @@ export interface SummarizeResult {
  * returns a compact replacement. Errors are caught and reported, never thrown
  * through eviction paths.
  */
-export type Summarizer = (request: SummarizeRequest) => Promise<string | SummarizeResult>;
+export type Summarizer = (request: SummarizeRequest) => Promise<string | SummarizeResult> | string | SummarizeResult;
 
-/** Why an item left the exported context. */
-export type EvictionReason = "token-budget" | "item-limit" | "manual" | "replaced-by-summary";
+/**
+ * Why an item left the exported context.
+ *
+ * - `token-budget` / `item-limit`: the global limits.
+ * - `kind-budget`: a per-kind sub-budget (`kindBudgets`).
+ * - `expired`: the item's TTL passed.
+ * - `duplicate`: a newer exact or near duplicate replaced it (`dedupe`).
+ * - `manual`: `remove()`, `replaceFileChunk()`.
+ * - `replaced-by-summary`: a summary took its place.
+ */
+export type EvictionReason =
+  | "token-budget"
+  | "item-limit"
+  | "kind-budget"
+  | "section-budget"
+  | "expired"
+  | "duplicate"
+  | "manual"
+  | "replaced-by-summary";
 
 /** Record describing one evicted item. */
 export interface EvictionRecord {
@@ -363,6 +449,10 @@ export interface EvictionRecord {
   readonly reason: EvictionReason;
   /** The evicting operation: add-time pruning, export, compaction or explicit removal. */
   readonly origin: "add" | "export" | "compact" | "manual";
+  /** Human-readable detail, for example why an item can never fit. */
+  readonly detail?: string;
+  /** Wall-clock time of the eviction (ms since the epoch). */
+  readonly at?: number;
 }
 
 /** Record describing a summary item that replaced dropped items. */
@@ -449,6 +539,10 @@ export interface BudgetDecision {
   readonly decision: "keep" | "drop";
   /** Why the item is dropped, or `fits` when it is kept. */
   readonly reason: EvictionReason | "fits";
+  /** True when the item can never be evicted (pinned, or a protected system message). */
+  readonly protected?: boolean;
+  /** Human-readable detail for a drop. */
+  readonly detail?: string;
 }
 
 /**
@@ -483,8 +577,21 @@ export interface ExportOptions {
 
 /** Options accepted by the {@link ContextGuard} constructor. */
 export interface ContextGuardOptions {
-  /** Hard token budget for exported context. */
+  /**
+   * Hard token budget for exported context. With `maxOutputTokens`, this is
+   * the model's context window and the input budget is the difference.
+   */
   maxTokens: number;
+  /**
+   * Tokens reserved for the model's response. The input budget becomes
+   * `maxTokens - maxOutputTokens`. Default `0`.
+   */
+  maxOutputTokens?: number;
+  /**
+   * Token sub-budgets per named section, for example `{ scratch: 2000 }`.
+   * Items over their section's budget are dropped with `section-budget`.
+   */
+  sectionBudgets?: Record<string, number>;
   /** Maximum number of exported items. Defaults to `Infinity`. */
   maxItems?: number;
   /**
@@ -527,6 +634,43 @@ export interface ContextGuardOptions {
    * keeps none. Not persisted by `serialize()`.
    */
   offload?: number;
+  /**
+   * Treat system messages like pinned items: never evicted. Default `false`.
+   */
+  protectSystem?: boolean;
+  /**
+   * Merge duplicates on add. `true` merges exact duplicates and near
+   * duplicates with a similarity of at least `0.9`. The newer item stays and
+   * inherits the pin and the higher priority. Default `false`.
+   */
+  dedupe?: boolean | DedupeOptions;
+  /**
+   * Per-kind token sub-budgets, for example `{ "tool-result": 1500 }`.
+   * Protected items count towards their kind but are never dropped.
+   */
+  kindBudgets?: Partial<Record<ItemKind, number>>;
+  /** Wall clock in milliseconds, used for TTLs. Default `Date.now`. */
+  clock?: () => number;
+  /**
+   * Summarizer used when `summarizer` fails, times out, returns nothing or
+   * returns a summary that is not smaller than what it replaces. Pass
+   * {@link createExtractiveSummarizer}() for a deterministic local fallback.
+   */
+  fallbackSummarizer?: Summarizer;
+  /** Abandon a summarizer call after this many milliseconds. Default: no timeout. */
+  summarizerTimeoutMs?: number;
+  /** Number of eviction records kept by `evictionHistory()`. Default `200`. */
+  historyLimit?: number;
+}
+
+/** Options for duplicate merging. */
+export interface DedupeOptions {
+  /** Merge near duplicates. Default `true`. */
+  nearDuplicates?: boolean;
+  /** Minimum similarity (word 3-gram Jaccard, `0..1`) for a near duplicate. Default `0.9`. */
+  threshold?: number;
+  /** Ignore near duplicates shorter than this many characters. Default `40`. */
+  minLength?: number;
 }
 
 /** Resolved options exposed by {@link ContextGuard.options}. */
@@ -559,6 +703,20 @@ export interface ResolvedContextGuardOptions {
   readonly maxItemTokens: number;
   /** Number of dropped items kept for `recall()`. */
   readonly offload: number;
+  /** True when system messages are never evicted. */
+  readonly protectSystem: boolean;
+  /** Resolved duplicate merging, or `false`. */
+  readonly dedupe: false | Readonly<Required<DedupeOptions>>;
+  /** Per-kind sub-budgets. */
+  readonly kindBudgets: Readonly<Partial<Record<ItemKind, number>>>;
+  /** Per-section token sub-budgets. */
+  readonly sectionBudgets: Readonly<Record<string, number>>;
+  /** Tokens reserved for the response. */
+  readonly maxOutputTokens: number;
+  /** Input budget used for trimming: `maxTokens - maxOutputTokens`. */
+  readonly inputBudget: number;
+  /** True when a fallback summarizer is configured. */
+  readonly hasFallbackSummarizer: boolean;
 }
 
 /** Summary statistics from {@link ContextGuard.stats}. */
@@ -573,4 +731,99 @@ export interface GuardStats {
   readonly pendingEvictions: number;
   /** Active strategy name. */
   readonly strategy: string;
+  /** Token budget. */
+  readonly budget: number;
+  /** Item limit, `Infinity` when unlimited. */
+  readonly maxItems: number;
+  /** Tokens left before the budget is reached (never negative). */
+  readonly remaining: number;
+  /** `tokens / budget`. Above `1` when the buffer is over budget. */
+  readonly utilization: number;
+  /** True when the held items exceed the token budget or the item limit. */
+  readonly overBudget: boolean;
+  /** Items that can never be evicted (pinned or protected system messages). */
+  readonly protected: number;
+  /** Tokens of protected items. */
+  readonly protectedTokens: number;
+  /** Item count and tokens per kind. */
+  readonly byKind: Readonly<
+    Record<
+      ItemKind,
+      {
+        /** Items of this kind. */
+        readonly items: number;
+        /** Tokens of this kind. */
+        readonly tokens: number;
+      }
+    >
+  >;
+  /** Items and tokens per named section (items without a section are not listed). */
+  readonly bySection: Readonly<
+    Record<
+      string,
+      {
+        /** Items in this section. */
+        readonly items: number;
+        /** Tokens in this section. */
+        readonly tokens: number;
+      }
+    >
+  >;
+  /** Tokens reserved for the response (`maxOutputTokens`). */
+  readonly reserved: number;
+  /** Ids of items currently streaming (protected until their stream ends). */
+  readonly streaming: number;
+  /** Evictions per reason over the guard's lifetime (since construction or `clear()`). */
+  readonly evictions: Readonly<Record<EvictionReason, number>>;
+  /** Summaries created. */
+  readonly summaries: number;
+  /** Dropped items available to `recall()`. */
+  readonly offloaded: number;
+  /** Items with an expiry. */
+  readonly expiring: number;
+  /** Token estimator name. */
+  readonly estimator: string;
 }
+
+/** One entry of {@link ContextGuard.explain}. */
+export interface ItemExplanation {
+  /** Item id. */
+  readonly id: string;
+  /** Item kind. */
+  readonly kind: ItemKind;
+  /** Short label. */
+  readonly label: string;
+  /** `kept` and `would-drop` describe held items; `dropped` comes from the eviction history. */
+  readonly status: "kept" | "would-drop" | "dropped";
+  /** Why: `fits`, `protected` or an eviction reason. */
+  readonly reason: EvictionReason | "fits" | "protected";
+  /** Estimated tokens. */
+  readonly tokens: number;
+  /** Strategy score. */
+  readonly score: number;
+  /** Named score parts. */
+  readonly parts: Readonly<Record<string, number>>;
+  /** Eviction priority, when known. */
+  readonly priority?: number;
+  /** Operation that dropped the item, for `dropped` entries. */
+  readonly origin?: EvictionRecord["origin"];
+  /** Extra detail, when any. */
+  readonly detail?: string;
+  /** One readable sentence. */
+  readonly message: string;
+}
+
+/** Events emitted by {@link ContextGuard.on}. */
+export interface GuardEventMap {
+  /** An item entered the buffer (added, recalled or a summary). */
+  add: ContextItem;
+  /** An item left the buffer. */
+  evict: EvictionRecord;
+  /** A summary replaced dropped items. */
+  summarize: SummaryRecord;
+  /** A non-fatal problem, for example a failed summarizer. */
+  warning: string;
+}
+
+/** Listener for one {@link GuardEventMap} event. */
+export type GuardListener<K extends keyof GuardEventMap> = (payload: GuardEventMap[K]) => void;

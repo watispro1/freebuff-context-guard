@@ -80,7 +80,7 @@ function flattenContent(value: unknown): string {
           }
           if (block.type === "tool_use") {
             const name = typeof block.name === "string" ? block.name : "tool";
-            let input = "";
+            let input: string;
             try {
               input = JSON.stringify(block.input ?? {});
             } catch {
@@ -128,7 +128,7 @@ function renderToolCalls(value: unknown): string {
     const fn = isRecord(call.function) ? call.function : undefined;
     const name = typeof fn?.name === "string" ? fn.name : typeof call.name === "string" ? call.name : "tool";
     const args = fn?.arguments ?? call.input ?? call.arguments ?? {};
-    let rendered = "";
+    let rendered: string;
     try {
       rendered = typeof args === "string" ? args : JSON.stringify(args);
     } catch {

@@ -11,6 +11,13 @@ import type {
   BudgetDecision,
   BudgetPlan,
   CompositeWeights,
+  DedupeOptions,
+  EvictionReason,
+  GuardEventMap,
+  GuardListener,
+  ItemExplanation,
+  SummarizeResult,
+  Summarizer,
   ContextGuardOptions,
   ContextItem,
   EmbeddingProvider,
@@ -46,6 +53,12 @@ import {
 } from "./scoring/registry.js";
 import { DEFAULT_COMPOSITE_WEIGHTS } from "./scoring/composite.js";
 import { clamp01, createWordMatcher, itemLabel, normalizePath } from "./scoring/utils.js";
+import { planTrim, type TrimPlan } from "./trim.js";
+import { GuardEmitter } from "./events.js";
+import { identityKey, jaccard, normalizeForDedupe, shingles } from "./dedupe.js";
+import { callSummarizer } from "./summarize.js";
+import { buildExplanations } from "./explain.js";
+import { resolveModelPreset } from "./models.js";
 import {
   STATE_VERSION,
   migrateState,
@@ -67,15 +80,101 @@ function defaultIdFactory(): string {
   return `cg_${idCounter.toString(36)}_${Math.random().toString(36).slice(2, 8)}`;
 }
 
-interface RankedItem {
-  readonly item: ContextItem;
-  readonly explanation: ScoreExplanation;
+type TrimResult = TrimPlan;
+
+/** Every eviction reason, for zeroed counters. */
+function emptyReasonCounts(): Record<EvictionReason, number> {
+  return {
+    "token-budget": 0,
+    "item-limit": 0,
+    "kind-budget": 0,
+    "section-budget": 0,
+    expired: 0,
+    duplicate: 0,
+    manual: 0,
+    "replaced-by-summary": 0,
+  };
 }
 
-interface TrimResult {
-  readonly keptIds: ReadonlySet<string>;
-  readonly droppedItems: readonly ContextItem[];
-  readonly dropped: readonly EvictionRecord[];
+const ITEM_KINDS: readonly ItemKind[] = ["message", "file", "tool-result", "plan-step", "image"];
+
+/** Validate and resolve the `dedupe` option. */
+function resolveDedupe(value: boolean | DedupeOptions | undefined): false | Required<DedupeOptions> {
+  if (value === undefined || value === false) return false;
+  const options: DedupeOptions = value === true ? {} : value;
+  if (typeof options !== "object" || options === null) {
+    throw new InvalidBudgetError("dedupe must be a boolean or an options object.");
+  }
+  const threshold = options.threshold ?? 0.9;
+  if (!Number.isFinite(threshold) || threshold <= 0 || threshold > 1) {
+    throw new InvalidBudgetError(`dedupe.threshold must be in (0, 1], got ${String(options.threshold)}.`);
+  }
+  const minLength = options.minLength ?? 40;
+  if (!Number.isFinite(minLength) || minLength < 0) {
+    throw new InvalidBudgetError(`dedupe.minLength must be a non-negative number, got ${String(options.minLength)}.`);
+  }
+  return { nearDuplicates: options.nearDuplicates !== false, threshold, minLength };
+}
+
+/** Validate the `kindBudgets` option. */
+function resolveKindBudgets(value: Partial<Record<ItemKind, number>> | undefined): Partial<Record<ItemKind, number>> {
+  if (value === undefined) return {};
+  if (typeof value !== "object" || value === null) throw new InvalidBudgetError("kindBudgets must be an object.");
+  const result: Partial<Record<ItemKind, number>> = {};
+  for (const [kind, budget] of Object.entries(value)) {
+    if (!ITEM_KINDS.includes(kind as ItemKind)) {
+      throw new InvalidBudgetError(`kindBudgets has an unknown kind "${kind}".`);
+    }
+    if (budget === undefined) continue;
+    if (typeof budget !== "number" || !Number.isFinite(budget) || budget < 0) {
+      throw new InvalidBudgetError(`kindBudgets.${kind} must be a non-negative finite number, got ${String(budget)}.`);
+    }
+    result[kind as ItemKind] = budget;
+  }
+  return result;
+}
+
+/** Validate the `sectionBudgets` option. */
+function resolveSectionBudgets(value: Record<string, number> | undefined): Record<string, number> {
+  if (value === undefined) return {};
+  if (typeof value !== "object" || value === null) throw new InvalidBudgetError("sectionBudgets must be an object.");
+  const result: Record<string, number> = {};
+  for (const [section, budget] of Object.entries(value)) {
+    if (budget === undefined) continue;
+    if (typeof budget !== "number" || !Number.isFinite(budget) || budget < 0) {
+      throw new InvalidBudgetError(`sectionBudgets.${section} must be a non-negative finite number, got ${String(budget)}.`);
+    }
+    result[section] = budget;
+  }
+  return result;
+}
+
+/** Validate a section name. */
+function assertSection(section: unknown): asserts section is string | undefined {
+  if (section !== undefined && (typeof section !== "string" || section.trim().length === 0)) {
+    throw new InvalidItemError("Item section must be a non-empty string when provided.");
+  }
+}
+
+/** Validate TTL input fields and turn them into an absolute expiry. */
+function resolveExpiry(
+  input: { ttlMs?: number; expiresAt?: number },
+  now: () => number,
+): { expiresAt?: number; addedAt?: number } {
+  if (input.expiresAt !== undefined) {
+    if (typeof input.expiresAt !== "number" || !Number.isFinite(input.expiresAt)) {
+      throw new InvalidItemError("expiresAt must be a finite number (ms since the epoch).");
+    }
+    return { expiresAt: input.expiresAt, addedAt: now() };
+  }
+  if (input.ttlMs !== undefined) {
+    if (typeof input.ttlMs !== "number" || !Number.isFinite(input.ttlMs) || input.ttlMs <= 0) {
+      throw new InvalidItemError("ttlMs must be a positive finite number.");
+    }
+    const addedAt = now();
+    return { expiresAt: addedAt + input.ttlMs, addedAt };
+  }
+  return {};
 }
 
 /** Validate a caller-supplied eviction priority. */
@@ -83,20 +182,6 @@ function assertPriority(priority: number): void {
   if (typeof priority !== "number" || !Number.isFinite(priority)) {
     throw new InvalidItemError("Item priority must be a finite number.");
   }
-}
-
-/**
- * Worst-first order: lower priority, then lower score, then older, then id.
- * Fully deterministic.
- */
-function compareWorstFirst(a: RankedItem, b: RankedItem): number {
-  const priorityA = a.item.priority ?? 0;
-  const priorityB = b.item.priority ?? 0;
-  if (priorityA !== priorityB) return priorityA - priorityB;
-  if (a.explanation.total !== b.explanation.total) return a.explanation.total - b.explanation.total;
-  if (a.item.seq !== b.item.seq) return a.item.seq - b.item.seq;
-  if (a.item.id === b.item.id) return 0;
-  return a.item.id < b.item.id ? -1 : 1;
 }
 
 /**
@@ -120,7 +205,13 @@ export class ContextGuard {
   /** Strategy registry for this guard. Add custom strategies here. */
   readonly strategies: StrategyRegistry;
 
+  /** Input budget: the configured `maxTokens` minus the response reserve. */
   #maxTokens: number;
+  /** Tokens reserved for the response (`maxOutputTokens`). */
+  #reserve = 0;
+  #sectionBudgets: Record<string, number> = {};
+  /** Ids of items being streamed; protected until their stream ends. */
+  readonly #streaming = new Set<string>();
   #maxItems: number;
   #maxItemTokens: number;
   #offloadLimit: number;
@@ -134,10 +225,31 @@ export class ContextGuard {
   readonly #summarizer: ContextGuardOptions["summarizer"];
   readonly #embedder: EmbeddingProvider | undefined;
   readonly #createdAt: string;
+  readonly #protectSystem: boolean;
+  readonly #dedupe: false | Required<DedupeOptions>;
+  readonly #kindBudgets: Partial<Record<ItemKind, number>>;
+  readonly #wallClock: () => number;
+  readonly #fallbackSummarizer: Summarizer | undefined;
+  readonly #summarizerTimeoutMs: number | undefined;
+  readonly #historyLimit: number;
+  readonly #emitter: GuardEmitter;
+  /** Built-in strategy instances, whose `score()` always equals `explain().total`. */
+  #builtIns: WeakSet<ScoringStrategy> = new WeakSet();
+  readonly #shingleCache = new WeakMap<ContextItem, Set<string>>();
+  #history: EvictionRecord[] = [];
+  #lifetime: Record<EvictionReason, number> = emptyReasonCounts();
+  #lock: Promise<unknown> = Promise.resolve();
 
   #items: ContextItem[] = [];
   #tokenTotal = 0;
-  #offload: ContextItem[] = [];
+  /**
+   * Lazy id index and expiring-item count over `#items`. `null` means stale:
+   * bulk rewrites of `#items` drop it and the next lookup rebuilds it in one
+   * pass, while pushes and removals keep it current in O(1).
+   */
+  #index: { byId: Map<string, ContextItem>; expiring: number } | null = null;
+  /** Offloaded items by id, oldest first (a Map keeps insertion order). */
+  #offload = new Map<string, ContextItem>();
   #pending: EvictionRecord[] = [];
   #summaries: SummaryRecord[] = [];
   #extensions: Record<string, unknown> = {};
@@ -177,8 +289,27 @@ export class ContextGuard {
     if (!Number.isInteger(offload) || offload < 0) {
       throw new InvalidBudgetError(`offload must be a non-negative integer, got ${String(options.offload)}.`);
     }
+    const historyLimit = options.historyLimit ?? 200;
+    if (!Number.isInteger(historyLimit) || historyLimit < 0) {
+      throw new InvalidBudgetError(`historyLimit must be a non-negative integer, got ${String(options.historyLimit)}.`);
+    }
+    const timeout = options.summarizerTimeoutMs;
+    if (timeout !== undefined && (!Number.isFinite(timeout) || timeout <= 0)) {
+      throw new InvalidBudgetError(`summarizerTimeoutMs must be a positive finite number, got ${String(timeout)}.`);
+    }
+    if (options.clock !== undefined && typeof options.clock !== "function") {
+      throw new InvalidBudgetError("clock must be a function that returns milliseconds.");
+    }
+    const reserve = options.maxOutputTokens ?? 0;
+    if (!Number.isFinite(reserve) || reserve < 0 || reserve >= options.maxTokens) {
+      throw new InvalidBudgetError(
+        `maxOutputTokens must be at least 0 and below maxTokens (${options.maxTokens}), got ${String(options.maxOutputTokens)}.`,
+      );
+    }
 
-    this.#maxTokens = options.maxTokens;
+    this.#reserve = reserve;
+    this.#maxTokens = options.maxTokens - reserve;
+    this.#sectionBudgets = resolveSectionBudgets(options.sectionBudgets);
     this.#maxItems = maxItems;
     this.#maxItemTokens = maxItemTokens;
     this.#offloadLimit = offload;
@@ -197,6 +328,16 @@ export class ContextGuard {
     this.#summarizer = options.summarizer;
     this.#embedder = options.embedder;
     this.#createdAt = new Date().toISOString();
+    this.#protectSystem = options.protectSystem === true;
+    this.#dedupe = resolveDedupe(options.dedupe);
+    this.#kindBudgets = resolveKindBudgets(options.kindBudgets);
+    this.#wallClock = options.clock ?? Date.now;
+    this.#fallbackSummarizer = options.fallbackSummarizer;
+    this.#summarizerTimeoutMs = timeout;
+    this.#historyLimit = historyLimit;
+    this.#emitter = new GuardEmitter((event, error) => {
+      this.#warnOnce(`A "${event}" listener threw: ${error instanceof Error ? error.message : String(error)}.`, false);
+    });
 
     const builtIns = createBuiltInStrategies({
       weights: this.#weights,
@@ -205,6 +346,7 @@ export class ContextGuard {
         ? this.#strategyOptions.semanticDimensions
         : undefined,
     });
+    this.#builtIns = new WeakSet(builtIns);
     this.strategies = new StrategyRegistry([...builtIns, ...(options.strategies ?? [])]);
     this.#strategy = this.strategies.resolve(options.strategy ?? DEFAULT_STRATEGY_NAME);
   }
@@ -233,6 +375,39 @@ export class ContextGuard {
    * @param json - Serialized state.
    * @param overrides - Options that win over the persisted values.
    */
+  /**
+   * Create a guard sized for a known model: `maxTokens` is its context
+   * window, `maxOutputTokens` its output limit and `model` its token family
+   * (see {@link MODEL_PRESETS}). Any option in `overrides` wins.
+   *
+   * @example
+   * ```ts
+   * const guard = ContextGuard.forModel("claude-sonnet-4", { maxOutputTokens: 8000 });
+   * ```
+   *
+   * @param model - Model id, for example `gpt-4o` or `claude-sonnet-4-20250514`.
+   * @throws {@link InvalidBudgetError} for an unknown model.
+   */
+  static forModel(model: string, overrides: Partial<ContextGuardOptions> = {}): ContextGuard {
+    const preset = resolveModelPreset(model);
+    if (!preset) throw new InvalidBudgetError(`Unknown model "${model}"; pass maxTokens to the constructor instead.`);
+    return new ContextGuard({
+      maxTokens: preset.contextWindow,
+      maxOutputTokens: overrides.maxTokens !== undefined ? 0 : preset.maxOutputTokens,
+      model: preset.family,
+      ...overrides,
+    });
+  }
+
+  /**
+   * Restore a guard from a JSON string written by `serialize()` / `toJSON()`.
+   *
+   * @param json - Saved state.
+   * @param overrides - Options that win over the persisted values (for
+   *   example a tokenizer or summarizer, which are never saved).
+   * @throws {@link StateParseError} when the text is not valid JSON.
+   * @throws {@link StateMigrationError} when the state cannot be migrated.
+   */
   static fromJSON(json: string, overrides: Partial<ContextGuardOptions> = {}): ContextGuard {
     const state = parseState(json);
     const guard = new ContextGuard(stateToGuardOptions(state, overrides));
@@ -241,22 +416,33 @@ export class ContextGuard {
   }
 
   #restore(state: SerializedGuardState): void {
-    this.#items = state.items.map((item) => {
+    // Ids must be unique: get(), remove() and pin() address items by id. A
+    // hand-edited or merged state file can repeat one, so later copies get a
+    // suffix instead of silently shadowing the first.
+    const seen = new Set<string>();
+    const restored = state.items.map((item) => {
+      let id = item.id;
+      for (let n = 2; seen.has(id); n += 1) id = `${item.id}~${n}`;
+      seen.add(id);
       const tokens = estimateItemTokens(this.#estimator, item);
-      return { ...item, tokens } as ContextItem;
+      return { ...item, id, tokens } as ContextItem;
     });
+    this.#setItems(restored);
     this.#clock = this.#items.reduce((max, item) => Math.max(max, item.seq), state.clock);
     this.#pending = state.pending.map((record) => ({ ...record, parts: { ...record.parts } }));
     this.#summaries = [...state.summaries];
     this.#extensions = state.extensions ? { ...state.extensions } : {};
-    this.#tokenTotal = this.#items.reduce((sum, item) => sum + item.tokens, 0);
-    this.#offload = [];
+    this.#offload = new Map();
+    this.#history = [];
   }
 
   /** Resolved, read-only view of the active configuration. */
   get options(): ResolvedContextGuardOptions {
     return {
-      maxTokens: this.#maxTokens,
+      maxTokens: this.#maxTokens + this.#reserve,
+      maxOutputTokens: this.#reserve,
+      inputBudget: this.#maxTokens,
+      sectionBudgets: { ...this.#sectionBudgets },
       maxItems: this.#maxItems,
       deferTrim: this.#deferTrim,
       strategy: this.#strategy.name,
@@ -270,6 +456,10 @@ export class ContextGuard {
       hasEmbedder: this.#embedder !== undefined,
       maxItemTokens: this.#maxItemTokens,
       offload: this.#offloadLimit,
+      protectSystem: this.#protectSystem,
+      dedupe: this.#dedupe === false ? false : { ...this.#dedupe },
+      kindBudgets: { ...this.#kindBudgets },
+      hasFallbackSummarizer: this.#fallbackSummarizer !== undefined,
     };
   }
 
@@ -288,20 +478,142 @@ export class ContextGuard {
     return [...this.#items];
   }
 
-  /** Summary statistics. */
+  /** Summary statistics: size, budget use, per-kind totals and lifetime evictions. */
   stats(): GuardStats {
+    const byKind = Object.fromEntries(ITEM_KINDS.map((kind) => [kind, { items: 0, tokens: 0 }])) as Record<
+      ItemKind,
+      { items: number; tokens: number }
+    >;
+    const bySection: Record<string, { items: number; tokens: number }> = {};
+    let pinned = 0;
+    let protectedCount = 0;
+    let protectedTokens = 0;
+    let expiring = 0;
+    for (const item of this.#items) {
+      byKind[item.kind].items += 1;
+      byKind[item.kind].tokens += item.tokens;
+      if (item.section !== undefined) {
+        const entry = (bySection[item.section] ??= { items: 0, tokens: 0 });
+        entry.items += 1;
+        entry.tokens += item.tokens;
+      }
+      if (item.pinned) pinned += 1;
+      if (this.#isProtected(item)) {
+        protectedCount += 1;
+        protectedTokens += item.tokens;
+      }
+      if (item.expiresAt !== undefined) expiring += 1;
+    }
     return {
       items: this.#items.length,
       tokens: this.tokens,
-      pinned: this.#items.filter((item) => item.pinned).length,
+      pinned,
       pendingEvictions: this.#pending.length,
       strategy: this.#strategy.name,
+      budget: this.#maxTokens,
+      maxItems: this.#maxItems,
+      remaining: Math.max(0, this.#maxTokens - this.#tokenTotal),
+      utilization: this.#tokenTotal / this.#maxTokens,
+      overBudget: this.#isOverBudget(),
+      protected: protectedCount,
+      protectedTokens,
+      byKind,
+      bySection,
+      reserved: this.#reserve,
+      streaming: this.#streaming.size,
+      evictions: { ...this.#lifetime },
+      summaries: this.#summaries.length,
+      offloaded: this.#offload.size,
+      expiring,
+      estimator: this.#estimator.name,
     };
   }
 
-  /** Get one item by id. */
+  /**
+   * Subscribe to guard events: `add`, `evict`, `summarize` and `warning`.
+   * Listener errors are caught and turned into report warnings.
+   *
+   * @returns A function that removes the listener.
+   */
+  on<K extends keyof GuardEventMap>(event: K, listener: GuardListener<K>): () => void {
+    if (typeof listener !== "function") throw new InvalidItemError("Listener must be a function.");
+    return this.#emitter.on(event, listener);
+  }
+
+  /** Remove a listener added with {@link ContextGuard.on}. */
+  off<K extends keyof GuardEventMap>(event: K, listener: GuardListener<K>): void {
+    this.#emitter.off(event, listener);
+  }
+
+  /**
+   * The most recent evictions, oldest first, up to `historyLimit`. Unlike
+   * the report's `dropped` list, the history survives `consumeEvictions` and
+   * `clearEvictionLog()`. It is not persisted.
+   */
+  evictionHistory(): readonly EvictionRecord[] {
+    return this.#history.map((record) => ({ ...record, parts: { ...record.parts } }));
+  }
+
+  /** True when the item is never evicted: pinned, or a protected system message. */
+  isProtected(id: string): boolean {
+    const item = this.get(id);
+    return item ? this.#isProtected(item) : false;
+  }
+
+  #isProtected(item: ContextItem): boolean {
+    return (
+      item.pinned ||
+      (this.#protectSystem && item.kind === "message" && item.role === "system") ||
+      (this.#streaming.size > 0 && this.#streaming.has(item.id))
+    );
+  }
+
+  #ensureIndex(): { byId: Map<string, ContextItem>; expiring: number } {
+    if (this.#index) return this.#index;
+    const byId = new Map<string, ContextItem>();
+    let expiring = 0;
+    for (const item of this.#items) {
+      byId.set(item.id, item);
+      if (item.expiresAt !== undefined) expiring += 1;
+    }
+    this.#index = { byId, expiring };
+    return this.#index;
+  }
+
+  /** Replace the held items wholesale and recompute the token total. */
+  #setItems(items: ContextItem[]): void {
+    this.#items = items;
+    this.#index = null;
+    let total = 0;
+    for (const item of items) total += item.tokens;
+    this.#tokenTotal = total;
+  }
+
+  /** Append one item, keeping the total and the index current. */
+  #pushItem(item: ContextItem): void {
+    this.#items.push(item);
+    this.#tokenTotal += item.tokens;
+    if (this.#index) {
+      this.#index.byId.set(item.id, item);
+      if (item.expiresAt !== undefined) this.#index.expiring += 1;
+    }
+  }
+
+  /** Swap a held item for an updated copy (same id), keeping the total current. */
+  #replaceItem(previous: ContextItem, next: ContextItem): void {
+    const index = this.#items.indexOf(previous);
+    if (index === -1) return;
+    this.#items[index] = next;
+    this.#tokenTotal += next.tokens - previous.tokens;
+    if (this.#index) {
+      this.#index.byId.set(next.id, next);
+      this.#index.expiring += (next.expiresAt !== undefined ? 1 : 0) - (previous.expiresAt !== undefined ? 1 : 0);
+    }
+  }
+
+  /** Get one item by id. O(1). */
   get(id: string): ContextItem | undefined {
-    return this.#items.find((item) => item.id === id);
+    return this.#ensureIndex().byId.get(id);
   }
 
   /**
@@ -338,7 +650,7 @@ export class ContextGuard {
     if (!MESSAGE_ROLES.has(input.role)) {
       throw new InvalidItemError(`Message role must be system, user, assistant or tool, got "${String(input.role)}".`);
     }
-    const base = this.#base(input.id, input.pinned, input.meta, input.priority);
+    const base = this.#base(input.id, input.pinned, input.meta, input.priority, input);
     const item: MessageItem = {
       kind: "message",
       id: base.id,
@@ -347,6 +659,7 @@ export class ContextGuard {
       pinned: base.pinned,
       priority: base.priority,
       meta: base.meta,
+      ...base.expiry,
       role: input.role,
       content: input.content,
       ...(input.name !== undefined ? { name: input.name } : {}),
@@ -366,7 +679,7 @@ export class ContextGuard {
     }
     if (typeof input.content !== "string") throw new InvalidItemError("File content must be a string.");
     const limited = this.#limitContent(input.content, input.meta);
-    const base = this.#base(input.id, input.pinned, limited.meta, input.priority);
+    const base = this.#base(input.id, input.pinned, limited.meta, input.priority, input);
     const item: FileChunkItem = {
       kind: "file",
       id: base.id,
@@ -375,6 +688,7 @@ export class ContextGuard {
       pinned: base.pinned,
       priority: base.priority,
       meta: base.meta,
+      ...base.expiry,
       path: input.path,
       content: limited.content,
       ...(input.startLine !== undefined ? { startLine: input.startLine } : {}),
@@ -396,7 +710,7 @@ export class ContextGuard {
     }
     if (typeof input.content !== "string") throw new InvalidItemError("Tool result content must be a string.");
     const limited = this.#limitContent(input.content, input.meta);
-    const base = this.#base(input.id, input.pinned, limited.meta, input.priority);
+    const base = this.#base(input.id, input.pinned, limited.meta, input.priority, input);
     const item: ToolResultItem = {
       kind: "tool-result",
       id: base.id,
@@ -405,6 +719,7 @@ export class ContextGuard {
       pinned: base.pinned,
       priority: base.priority,
       meta: base.meta,
+      ...base.expiry,
       tool: input.tool,
       content: limited.content,
       ...(input.isError !== undefined ? { isError: input.isError } : {}),
@@ -431,7 +746,7 @@ export class ContextGuard {
     if (input.detail !== undefined && input.detail !== "low" && input.detail !== "high" && input.detail !== "auto") {
       throw new InvalidItemError(`Image detail must be low, high or auto, got "${String(input.detail)}".`);
     }
-    const base = this.#base(input.id, input.pinned, input.meta, input.priority);
+    const base = this.#base(input.id, input.pinned, input.meta, input.priority, input);
     const item: ImageItem = {
       kind: "image",
       id: base.id,
@@ -440,6 +755,7 @@ export class ContextGuard {
       pinned: base.pinned,
       priority: base.priority,
       meta: base.meta,
+      ...base.expiry,
       url: input.url,
       ...(input.mediaType !== undefined ? { mediaType: input.mediaType } : {}),
       content: input.content ?? "",
@@ -459,7 +775,7 @@ export class ContextGuard {
     if (input.status !== undefined && !PLAN_STATUSES.has(input.status)) {
       throw new InvalidItemError(`Plan status must be pending, active or done, got "${String(input.status)}".`);
     }
-    const base = this.#base(input.id, input.pinned, input.meta, input.priority);
+    const base = this.#base(input.id, input.pinned, input.meta, input.priority, input);
     const step = input.step ?? this.#items.filter((item) => item.kind === "plan-step").length + 1;
     if (!Number.isInteger(step) || step < 1) {
       throw new InvalidItemError("Plan step number must be a positive integer.");
@@ -472,6 +788,7 @@ export class ContextGuard {
       pinned: base.pinned,
       priority: base.priority,
       meta: base.meta,
+      ...base.expiry,
       step,
       content: input.content,
       ...(input.status !== undefined ? { status: input.status } : {}),
@@ -484,20 +801,25 @@ export class ContextGuard {
     pinned: boolean | undefined,
     meta: Record<string, unknown> | undefined,
     priority: number | undefined,
+    ttl: { ttlMs?: number; expiresAt?: number; section?: string } = {},
   ): {
     id: string;
     seq: number;
     pinned: boolean;
     priority: number;
     meta: Record<string, unknown>;
+    expiry: { expiresAt?: number; addedAt?: number; section?: string };
   } {
+    assertSection(ttl.section);
     if (id !== undefined && (typeof id !== "string" || id.trim().length === 0)) {
       throw new InvalidItemError("Item id must be a non-empty string when provided.");
     }
-    if (id !== undefined && this.#items.some((item) => item.id === id)) {
+    if (id !== undefined && this.#ensureIndex().byId.has(id)) {
       throw new InvalidItemError(`Duplicate item id "${id}".`);
     }
     if (priority !== undefined) assertPriority(priority);
+    const expiry: { expiresAt?: number; addedAt?: number; section?: string } = resolveExpiry(ttl, this.#wallClock);
+    if (ttl.section !== undefined) expiry.section = ttl.section;
     const seq = this.#now();
     if (!Number.isFinite(seq)) throw new InvalidItemError("Clock returned a non-finite sequence number.");
     this.#clock = Math.max(this.#clock, seq);
@@ -507,15 +829,103 @@ export class ContextGuard {
       pinned: pinned === true,
       priority: priority ?? 0,
       meta: meta ? { ...meta } : {},
+      expiry,
     };
   }
 
   #insertWithTokens(item: ContextItem): ContextItem {
-    const withTokens = { ...item, tokens: estimateItemTokens(this.#estimator, item) } as ContextItem;
-    this.#items.push(withTokens);
-    this.#tokenTotal += withTokens.tokens;
+    let withTokens = { ...item, tokens: estimateItemTokens(this.#estimator, item) } as ContextItem;
+    if (this.#dedupe !== false) withTokens = this.#mergeDuplicates(withTokens, "add");
+    this.#pushItem(withTokens);
+    this.#emitter.emit("add", withTokens);
     if (!this.#summarizer) this.#pruneOnAdd();
     return withTokens;
+  }
+
+  #shingles(item: ContextItem): Set<string> {
+    let cached = this.#shingleCache.get(item);
+    if (!cached) {
+      cached = shingles(item.content);
+      this.#shingleCache.set(item, cached);
+    }
+    return cached;
+  }
+
+  /**
+   * Find held items that duplicate `incoming`, remove them, and return
+   * `incoming` with the pin, the higher priority and a duplicate count
+   * carried over. The newest copy wins because it is the freshest.
+   */
+  #mergeDuplicates(
+    incoming: ContextItem,
+    origin: EvictionRecord["origin"],
+    options: false | Required<DedupeOptions> = this.#dedupe,
+  ): ContextItem {
+    if (options === false) return incoming;
+    const key = identityKey(incoming);
+    const exact = normalizeForDedupe(incoming.content);
+    const near = options.nearDuplicates && incoming.content.length >= options.minLength;
+    const victims: { item: ContextItem; detail: string }[] = [];
+    for (const held of this.#items) {
+      if (held.id === incoming.id || held.kind !== incoming.kind || identityKey(held) !== key) continue;
+      if (incoming.kind === "image" && held.kind === "image" && held.detail !== incoming.detail) continue;
+      if (normalizeForDedupe(held.content) === exact) {
+        victims.push({ item: held, detail: `exact duplicate of ${incoming.id}` });
+        continue;
+      }
+      if (!near || held.content.length < options.minLength) continue;
+      const similarity = jaccard(this.#shingles(held), this.#shingles(incoming));
+      if (similarity >= options.threshold) {
+        victims.push({ item: held, detail: `near duplicate of ${incoming.id} (similarity ${similarity.toFixed(2)})` });
+      }
+    }
+    if (victims.length === 0) return incoming;
+    let pinned = incoming.pinned;
+    let priority = incoming.priority ?? 0;
+    let count = typeof incoming.meta.duplicates === "number" ? incoming.meta.duplicates : 0;
+    for (const victim of victims) {
+      pinned = pinned || victim.item.pinned;
+      priority = Math.max(priority, victim.item.priority ?? 0);
+      count += 1 + (typeof victim.item.meta.duplicates === "number" ? victim.item.meta.duplicates : 0);
+    }
+    const ids = new Set(victims.map((victim) => victim.item.id));
+    this.#setItems(this.#items.filter((item) => !ids.has(item.id)));
+    for (const victim of victims) {
+      this.#pushOffload(victim.item);
+      this.#record({
+        id: victim.item.id,
+        kind: victim.item.kind,
+        label: itemLabel(victim.item),
+        tokens: victim.item.tokens,
+        score: 0,
+        parts: {},
+        reason: "duplicate",
+        origin,
+        detail: victim.detail,
+      });
+    }
+    return { ...incoming, pinned, priority, meta: { ...incoming.meta, duplicates: count } } as ContextItem;
+  }
+
+  /**
+   * Merge duplicates already in the buffer. Within each group of duplicates
+   * the newest item stays and inherits the pin and the highest priority.
+   * Works even when the `dedupe` option is off, with its defaults.
+   *
+   * @param options - Override the guard's dedupe options for this call.
+   * @returns Number of items removed.
+   */
+  dedupe(options?: DedupeOptions): number {
+    const resolved = resolveDedupe(options ?? (this.#dedupe === false ? true : this.#dedupe));
+    if (resolved === false) return 0;
+    const before = this.#items.length;
+    for (const item of [...this.#items].reverse()) {
+      const current = this.get(item.id);
+      if (!current) continue;
+      const merged = this.#mergeDuplicates(current, "manual", resolved);
+      if (merged !== current) this.#replaceItem(current, merged);
+    }
+    return before - this.#items.length;
   }
 
   /**
@@ -597,8 +1007,7 @@ export class ContextGuard {
       : this.#limitContent(content, item.meta);
     const updated = { ...item, content: limited.content, meta: limited.meta ?? item.meta } as ContextItem;
     const tokens = estimateItemTokens(this.#estimator, updated);
-    this.#items[this.#items.indexOf(item)] = { ...updated, tokens } as ContextItem;
-    this.#tokenTotal += tokens - item.tokens;
+    this.#replaceItem(item, { ...updated, tokens } as ContextItem);
     if (!this.#summarizer) this.#pruneOnAdd();
     return this.get(id);
   }
@@ -613,6 +1022,9 @@ export class ContextGuard {
     const item = this.get(id);
     if (!item) return false;
     item.pinned = false;
+    // The item is evictable again: trim now so the buffer is never left over
+    // budget until the next add.
+    if (!this.#summarizer) this.#pruneOnAdd();
     return true;
   }
 
@@ -672,9 +1084,14 @@ export class ContextGuard {
     if (index === -1) return false;
     const [item] = this.#items.splice(index, 1);
     if (item) {
+      this.#streaming.delete(item.id);
       this.#tokenTotal -= item.tokens;
+      if (this.#index) {
+        this.#index.byId.delete(item.id);
+        if (item.expiresAt !== undefined) this.#index.expiring -= 1;
+      }
       this.#pushOffload(item);
-      this.#pending.push({
+      this.#record({
         id: item.id,
         kind: item.kind,
         label: itemLabel(item),
@@ -688,21 +1105,117 @@ export class ContextGuard {
     return true;
   }
 
+  /**
+   * Record one eviction: the pending log for the next report, the bounded
+   * history, the lifetime counters and the `evict` event.
+   */
+  #record(record: EvictionRecord): void {
+    const stamped: EvictionRecord = record.at !== undefined ? record : { ...record, at: this.#wallClock() };
+    this.#pending.push(stamped);
+    this.#lifetime[stamped.reason] = (this.#lifetime[stamped.reason] ?? 0) + 1;
+    if (this.#historyLimit > 0) {
+      this.#history.push(stamped);
+      if (this.#history.length > this.#historyLimit) this.#history.splice(0, this.#history.length - this.#historyLimit);
+    }
+    this.#emitter.emit("evict", stamped);
+  }
+
   /** Drop all items and reports. Keeps configuration and the strategy registry. */
   clear(): void {
-    this.#items = [];
-    this.#tokenTotal = 0;
-    this.#offload = [];
+    this.#setItems([]);
+    this.#streaming.clear();
+    this.#offload = new Map();
     this.#pending = [];
     this.#summaries = [];
     this.#extensions = {};
     this.#warnings = [];
     this.#clock = 0;
+    this.#history = [];
+    this.#lifetime = emptyReasonCounts();
   }
 
   /** Clear recorded evictions after the caller has reported them. */
   clearEvictionLog(): void {
     this.#pending = [];
+  }
+
+  /**
+   * Items in a named section, in insertion order.
+   *
+   * @param name - Section name.
+   */
+  section(name: string): ContextItem[] {
+    return this.#items.filter((item) => item.section === name);
+  }
+
+  /**
+   * Remove every item in a section, pinned ones included. Removals are
+   * recorded as `manual` drops.
+   *
+   * @param name - Section name.
+   * @returns Number of items removed.
+   */
+  clearSection(name: string): number {
+    let removed = 0;
+    for (const item of this.section(name)) if (this.remove(item.id)) removed += 1;
+    return removed;
+  }
+
+  /**
+   * Set or clear (`undefined`) the token sub-budget of one section, then trim.
+   *
+   * @param name - Section name.
+   * @param budget - Non-negative token budget, or `undefined` to remove it.
+   */
+  setSectionBudget(name: string, budget: number | undefined): void {
+    assertSection(name);
+    const next = { ...this.#sectionBudgets };
+    if (budget === undefined) delete next[name];
+    else next[name] = budget;
+    this.#sectionBudgets = resolveSectionBudgets(next);
+    if (!this.#summarizer) this.#pruneOnAdd();
+  }
+
+  /**
+   * Start a streamed item: add it empty (or with initial content), then grow
+   * it chunk by chunk as a model or tool streams output. While the stream is
+   * open the item is protected, so other items are evicted to make room for
+   * it; when it ends it is scored and trimmed like any other item.
+   *
+   * @example
+   * ```ts
+   * const stream = guard.stream({ kind: "message", role: "assistant", content: "" });
+   * for await (const chunk of response) stream.append(chunk.text);
+   * stream.end();
+   * // or: await guard.stream({ kind: "tool-result", tool: "shell", content: "" }).consume(child.stdout);
+   * ```
+   *
+   * @param input - A message, tool result or file excerpt.
+   * @returns A handle to append to, end or abort the stream.
+   */
+  stream(input: Extract<AddItemInput, { kind: "message" | "tool-result" | "file" }>): ContextStream {
+    if (!input || typeof input !== "object" || !["message", "tool-result", "file"].includes(input.kind)) {
+      throw new InvalidItemError("stream() accepts a message, tool-result or file input.");
+    }
+    const item = this.add({ ...input, content: input.content ?? "" } as AddItemInput);
+    const id = item.id;
+    if (!this.get(id)) return new ContextStream(this, id, () => undefined, () => false);
+    this.#streaming.add(id);
+    let open = true;
+    const end = (): ContextItem | undefined => {
+      if (!open) return this.get(id);
+      open = false;
+      this.#streaming.delete(id);
+      if (!this.#summarizer) this.#pruneOnAdd();
+      return this.get(id);
+    };
+    const abort = (): boolean => {
+      if (!open) return false;
+      open = false;
+      this.#streaming.delete(id);
+      return this.remove(id);
+    };
+    return new ContextStream(this, id, end, abort);
   }
 
   /**
@@ -730,7 +1243,7 @@ export class ContextGuard {
    * Only filled when the `offload` option is greater than `0`.
    */
   droppedItems(): readonly ContextItem[] {
-    return [...this.#offload];
+    return [...this.#offload.values()];
   }
 
   /**
@@ -743,30 +1256,35 @@ export class ContextGuard {
    */
   recall(id: string): ContextItem | undefined {
     if (this.get(id)) return undefined;
-    const index = this.#offload.findIndex((item) => item.id === id);
-    if (index === -1) return undefined;
-    const [stored] = this.#offload.splice(index, 1);
+    const stored = this.#offload.get(id);
     if (!stored) return undefined;
+    this.#offload.delete(id);
     const seq = this.#now();
     if (!Number.isFinite(seq)) throw new InvalidItemError("Clock returned a non-finite sequence number.");
     this.#clock = Math.max(this.#clock, seq);
-    const item = { ...stored, seq, pinned: false, meta: { ...stored.meta, recalled: true } } as ContextItem;
-    this.#items.push(item);
-    this.#tokenTotal += item.tokens;
+    const restored = { ...stored, seq, pinned: false, meta: { ...stored.meta, recalled: true } } as ContextItem;
+    // The tokenizer may have changed since the drop; never trust a stale count.
+    const item = { ...restored, tokens: estimateItemTokens(this.#estimator, restored) } as ContextItem;
+    this.#pushItem(item);
+    this.#emitter.emit("add", item);
     if (!this.#summarizer) this.#pruneOnAdd();
     return this.get(id) ?? item;
   }
 
   /** Forget every offloaded item. */
   clearOffload(): void {
-    this.#offload = [];
+    this.#offload = new Map();
   }
 
   #pushOffload(item: ContextItem): void {
     if (this.#offloadLimit <= 0) return;
-    if (this.#offload.some((candidate) => candidate.id === item.id)) return;
-    this.#offload.push({ ...item, meta: { ...item.meta } } as ContextItem);
-    while (this.#offload.length > this.#offloadLimit) this.#offload.shift();
+    if (this.#offload.has(item.id)) return;
+    this.#offload.set(item.id, { ...item, meta: { ...item.meta } } as ContextItem);
+    while (this.#offload.size > this.#offloadLimit) {
+      const oldest = this.#offload.keys().next().value;
+      if (oldest === undefined) break;
+      this.#offload.delete(oldest);
+    }
   }
 
   /**
@@ -795,14 +1313,20 @@ export class ContextGuard {
    * @param budget - New token budget and/or item limit.
    * @throws {@link InvalidBudgetError} for invalid values.
    */
-  setBudget(budget: { maxTokens?: number; maxItems?: number }): void {
+  setBudget(budget: { maxTokens?: number; maxItems?: number; maxOutputTokens?: number }): void {
     if (budget.maxTokens !== undefined && (!Number.isFinite(budget.maxTokens) || budget.maxTokens <= 0)) {
       throw new InvalidBudgetError("maxTokens must be a positive finite number.");
     }
     if (budget.maxItems !== undefined && (!Number.isInteger(budget.maxItems) || budget.maxItems < 1)) {
       throw new InvalidBudgetError("maxItems must be a positive integer.");
     }
-    if (budget.maxTokens !== undefined) this.#maxTokens = budget.maxTokens;
+    const window = budget.maxTokens ?? this.#maxTokens + this.#reserve;
+    const reserve = budget.maxOutputTokens ?? this.#reserve;
+    if (!Number.isFinite(reserve) || reserve < 0 || reserve >= window) {
+      throw new InvalidBudgetError(`maxOutputTokens must be at least 0 and below maxTokens (${window}), got ${String(reserve)}.`);
+    }
+    this.#reserve = reserve;
+    this.#maxTokens = window - reserve;
     if (budget.maxItems !== undefined) this.#maxItems = budget.maxItems;
     if (!this.#summarizer) this.#pruneOnAdd();
   }
@@ -831,8 +1355,7 @@ export class ContextGuard {
 
   #recount(estimator: TokenEstimator): void {
     this.#estimator = estimator;
-    this.#items = this.#items.map((item) => ({ ...item, tokens: estimateItemTokens(estimator, item) }) as ContextItem);
-    this.#tokenTotal = this.#items.reduce((sum, item) => sum + item.tokens, 0);
+    this.#setItems(this.#items.map((item) => ({ ...item, tokens: estimateItemTokens(estimator, item) }) as ContextItem));
     if (!this.#summarizer) this.#pruneOnAdd();
   }
 
@@ -859,7 +1382,6 @@ export class ContextGuard {
    * recorded since {@link ContextGuard.clearEvictionLog}.
    */
   exportWithReport(options: ExportOptions = {}): ExportReport {
-    this.#warnings = [];
     const trim = this.#trim("export");
     const items = this.#items.filter((item) => trim.keptIds.has(item.id));
     const report = this.#buildReport(items, [...this.#pending, ...trim.dropped]);
@@ -897,6 +1419,8 @@ export class ContextGuard {
         pinned: item.pinned,
         decision: record ? "drop" : "keep",
         reason: record?.reason ?? "fits",
+        protected: this.#isProtected(item),
+        ...(record?.detail !== undefined ? { detail: record.detail } : {}),
       };
     });
     const included = decisions.length - trim.dropped.length;
@@ -923,6 +1447,19 @@ export class ContextGuard {
   }
 
   /**
+   * Explain, in plain terms, why items were dropped or kept.
+   *
+   * The result lists every item the eviction history remembers as `dropped`
+   * (oldest first), then every held item as `kept` or `would-drop` for the
+   * current budget. Nothing changes.
+   *
+   * @param id - Limit the answer to one item id.
+   */
+  explain(id?: string): ItemExplanation[] {
+    return buildExplanations(this.#history, this.explainBudget(), id, (itemId) => this.get(itemId) !== undefined);
+  }
+
+  /**
    * Async export: prepares embeddings, then exports.
    *
    * @returns Items to send to the model.
@@ -937,14 +1474,25 @@ export class ContextGuard {
    * compacted first, so dropped items are replaced by one summary item.
    */
   async exportWithReportAsync(options: ExportOptions = {}): Promise<ExportReport> {
-    await this.#prepare();
-    if (this.#summarizer) {
-      const preparedWarnings = [...this.#warnings];
-      const report = await this.compactAsync();
-      if (options.consumeEvictions === true) this.#pending = [];
-      return { ...report, warnings: [...new Set([...preparedWarnings, ...report.warnings])] };
-    }
-    return this.exportWithReport(options);
+    return this.#exclusive(async () => {
+      await this.#prepare();
+      if (this.#summarizer) {
+        const report = await this.#compactAsyncUnlocked();
+        if (options.consumeEvictions === true) this.#pending = [];
+        return report;
+      }
+      return this.exportWithReport(options);
+    });
+  }
+
+  /**
+   * Run async work one call at a time. Two overlapping `compactAsync()` calls
+   * would otherwise plan against the same items and apply the drops twice.
+   */
+  #exclusive<T>(work: () => Promise<T>): Promise<T> {
+    const run = this.#lock.then(work, work);
+    this.#lock = run.catch(() => undefined);
+    return run;
   }
 
   /**
@@ -953,7 +1501,7 @@ export class ContextGuard {
    */
   compact(): void {
     if (this.#summarizer) {
-      this.#warnings.push("compact() is synchronous and does not summarize; items were dropped.");
+      this.#warn("compact() is synchronous and does not summarize; items were dropped.");
     }
     const trim = this.#trim("compact");
     this.#applyDrops(trim.droppedItems, trim.dropped);
@@ -967,68 +1515,83 @@ export class ContextGuard {
    * @returns A report for the compacted context.
    */
   async compactAsync(): Promise<ExportReport> {
-    this.#warnings = [];
+    return this.#exclusive(() => this.#compactAsyncUnlocked());
+  }
+
+  async #compactAsyncUnlocked(): Promise<ExportReport> {
     await this.#prepare();
     const trim = this.#trim("compact");
     if (trim.droppedItems.length === 0) {
       return this.#buildReport(this.#items, [...this.#pending]);
     }
-    const summarizer = this.#summarizer;
-    if (!summarizer) {
+    if (!this.#summarizer) {
       this.#applyDrops(trim.droppedItems, trim.dropped);
       return this.#buildReport(this.#items, [...this.#pending]);
     }
 
+    // Expired and duplicate items are dropped, never summarized.
+    const summarizable = trim.droppedItems.filter((_, index) => {
+      const reason = trim.dropped[index]?.reason;
+      return reason !== "expired" && reason !== "duplicate";
+    });
+    // A rolling summarizer (createRollingSummarizer) folds the summaries the
+    // buffer already holds into the new one, so there is only ever one.
+    const folds = summarizable.length > 0 && (this.#summarizer as { foldsSummaries?: unknown }).foldsSummaries === true;
+    const summarizableIds = new Set(summarizable.map((item) => item.id));
+    const prior = folds
+      ? this.#items.filter((item) => item.meta.summary === true && !summarizableIds.has(item.id))
+      : [];
+    const inputs = [...prior, ...summarizable];
     const request: SummarizeRequest = {
-      items: trim.droppedItems,
-      tokens: trim.droppedItems.reduce((sum, item) => sum + item.tokens, 0),
+      items: inputs,
+      tokens: inputs.reduce((sum, item) => sum + item.tokens, 0),
       budget: this.#maxTokens,
       goal: this.#goal,
     };
-    let content: string | undefined;
-    let pinned = true;
-    let extraMeta: Record<string, unknown> = {};
-    try {
-      const result = await summarizer(request);
-      if (typeof result === "string") {
-        content = result;
-      } else if (result && typeof result.content === "string") {
-        content = result.content;
-        if (result.pinned === false) pinned = false;
-        if (result.meta) extraMeta = { ...result.meta };
-      }
-    } catch (error) {
-      this.#warnings.push(
-        `Summarizer failed (${error instanceof Error ? error.message : String(error)}); items were dropped.`,
-      );
-    }
+    const accepted = summarizable.length > 0 ? await this.#summarize(request) : undefined;
 
-    if (!content || content.trim().length === 0) {
+    // Items added or removed while the summarizer ran are not touched: only
+    // items that are still held are dropped.
+    if (!accepted) {
       this.#applyDrops(trim.droppedItems, trim.dropped);
       return this.#buildReport(this.#items, [...this.#pending]);
     }
-
-    const replaced = trim.dropped.map((record) => ({ ...record, reason: "replaced-by-summary" as const }));
-    this.#applyDrops(trim.droppedItems, replaced);
-    const summaryItem = this.#insertSummary(content, pinned, {
-      ...extraMeta,
+    const summarizedIds = new Set(summarizable.map((item) => item.id));
+    const replaced = trim.dropped.map((record) =>
+      summarizedIds.has(record.id) ? { ...record, reason: "replaced-by-summary" as const } : record,
+    );
+    const priorRecords: EvictionRecord[] = prior.map((item) => ({
+      id: item.id,
+      kind: item.kind,
+      label: itemLabel(item),
+      tokens: item.tokens,
+      score: 0,
+      parts: {},
+      reason: "replaced-by-summary",
+      origin: "compact",
+      detail: "folded into the next rolling summary",
+    }));
+    this.#applyDrops([...trim.droppedItems, ...prior], [...replaced, ...priorRecords]);
+    const summaryItem = this.#insertSummary(accepted.content, accepted.pinned, {
+      ...accepted.meta,
       summary: true,
-      replacedItems: trim.droppedItems.length,
+      replacedItems: inputs.length,
       replacedTokens: request.tokens,
     });
     const record: SummaryRecord = {
       id: summaryItem.id,
       tokens: summaryItem.tokens,
-      replaced: trim.droppedItems.length,
+      replaced: inputs.length,
       replacedTokens: request.tokens,
     };
     this.#summaries.push(record);
+    this.#emitter.emit("summarize", record);
 
     // The summary is pinned, so it can push the buffer over budget. Trim again
     // and let other items go first.
     this.#trimAndApply("compact");
     if (this.#isOverBudget()) {
-      const otherPins = this.#items.filter((item) => item.pinned && item.id !== summaryItem.id);
+      const otherPins = this.#items.filter((item) => this.#isProtected(item) && item.id !== summaryItem.id);
       const otherPinTokens = otherPins.reduce((sum, item) => sum + item.tokens, 0);
       // If the caller's own pins fit, the summary is the cause. Unpin it so a
       // trim can drop it, and the report stays inside the budget.
@@ -1037,12 +1600,65 @@ export class ContextGuard {
         if (current) current.pinned = false;
         this.#trimAndApply("compact");
         if (!this.get(summaryItem.id)) {
-          this.#warnings.push("Summary was dropped because it did not fit the token budget.");
+          this.#warn("Summary was dropped because it did not fit the token budget.");
         }
       }
     }
     const keptSummary = this.get(summaryItem.id) ? record : undefined;
     return this.#buildReport(this.#items, [...this.#pending], keptSummary);
+  }
+
+  /**
+   * Ask the summarizer, then the fallback, for a summary that is smaller than
+   * what it replaces. Returns `undefined` when neither produces one; the
+   * caller then drops the items.
+   */
+  async #summarize(
+    request: SummarizeRequest,
+  ): Promise<{ content: string; pinned: boolean; meta: Record<string, unknown> } | undefined> {
+    const candidates: [string, Summarizer][] = [];
+    if (this.#summarizer) candidates.push(["Summarizer", this.#summarizer]);
+    if (this.#fallbackSummarizer) candidates.push(["Fallback summarizer", this.#fallbackSummarizer]);
+    for (const [label, summarizer] of candidates) {
+      let result: string | SummarizeResult | undefined;
+      try {
+        result = await callSummarizer(summarizer, request, this.#summarizerTimeoutMs);
+      } catch (error) {
+        this.#warn(`${label} failed (${error instanceof Error ? error.message : String(error)}); ${this.#fallbackNote(label)}`);
+        continue;
+      }
+      const content = typeof result === "string" ? result : result && typeof result.content === "string" ? result.content : "";
+      if (content.trim().length === 0) {
+        this.#warn(`${label} returned no text; ${this.#fallbackNote(label)}`);
+        continue;
+      }
+      const pinned = typeof result === "object" && result !== null && result.pinned === false ? false : true;
+      const meta = typeof result === "object" && result !== null && result.meta ? { ...result.meta } : {};
+      const probe: MessageItem = {
+        kind: "message",
+        id: "probe",
+        seq: 0,
+        tokens: 0,
+        pinned,
+        meta: {},
+        role: "system",
+        content: `Conversation summary:\n${content}`,
+      };
+      const tokens = estimateItemTokens(this.#estimator, probe);
+      if (tokens >= request.tokens) {
+        this.#warn(
+          `${label} returned ${tokens} tokens for ${request.items.length} items of ${request.tokens} tokens; a summary must be smaller, so ${this.#fallbackNote(label)}`,
+        );
+        continue;
+      }
+      if (label !== "Summarizer") meta.fallback = true;
+      return { content, pinned, meta };
+    }
+    return undefined;
+  }
+
+  #fallbackNote(label: string): string {
+    return label === "Summarizer" && this.#fallbackSummarizer ? "trying the fallback." : "items were dropped.";
   }
 
   /** True when the buffer is above the token budget or the item limit. */
@@ -1070,20 +1686,41 @@ export class ContextGuard {
       content: `Conversation summary:\n${content}`,
     };
     const withTokens = { ...item, tokens: estimateItemTokens(this.#estimator, item) } as MessageItem;
-    this.#items.push(withTokens);
-    this.#tokenTotal += withTokens.tokens;
+    this.#pushItem(withTokens);
+    this.#emitter.emit("add", withTokens);
     return withTokens;
   }
 
+  /**
+   * Remove planned drops from the buffer. Only items that are still held are
+   * removed and recorded, so a plan made before an `await` cannot subtract
+   * tokens twice for an item that was removed in the meantime.
+   */
   #applyDrops(items: readonly ContextItem[], records: readonly EvictionRecord[]): void {
     if (items.length === 0) return;
-    const ids = new Set(items.map((item) => item.id));
+    const held = this.#ensureIndex().byId;
+    const ids = new Set<string>();
     for (const item of items) {
-      this.#tokenTotal -= item.tokens;
-      this.#pushOffload(item);
+      const current = held.get(item.id);
+      if (!current || ids.has(item.id)) continue;
+      ids.add(item.id);
+      this.#pushOffload(current);
     }
-    this.#items = this.#items.filter((item) => !ids.has(item.id));
-    this.#pending.push(...records);
+    if (ids.size === 0) return;
+    // Keep the index current instead of dropping it, so the next add does
+    // not rebuild it from scratch.
+    const index = this.#index;
+    this.#index = null;
+    this.#setItems(this.#items.filter((item) => !ids.has(item.id)));
+    if (index) {
+      for (const id of ids) {
+        const item = index.byId.get(id);
+        index.byId.delete(id);
+        if (item?.expiresAt !== undefined) index.expiring -= 1;
+      }
+      this.#index = index;
+    }
+    for (const record of records) if (ids.has(record.id)) this.#record(record);
   }
 
   #scoreContext(): ScoreContext {
@@ -1093,6 +1730,7 @@ export class ContextGuard {
       totalTokens: this.tokens,
       importance: this.#importance,
       config: this.#strategyOptions,
+      wallClock: this.#wallClock(),
     };
   }
 
@@ -1116,63 +1754,72 @@ export class ContextGuard {
     }
   }
 
-  #warnOnce(message: string): void {
-    if (this.#warnings.length < 50 && !this.#warnings.includes(message)) this.#warnings.push(message);
+  /**
+   * Rank with `score()` when it is known to agree with `explain().total`:
+   * built-in strategies, and strategies with no `explain`. A custom
+   * `explain` stays the ranking source, as before.
+   */
+  #rankByScore(): boolean {
+    return !this.#strategy.explain || this.#builtIns.has(this.#strategy);
+  }
+
+  #score(item: ContextItem, ctx: ScoreContext): number {
+    try {
+      const total = this.#strategy.score(item, ctx);
+      return Number.isFinite(total) ? clamp01(total) : 0;
+    } catch {
+      // Same fallback as #explain, which records the warning when the item is dropped.
+      return this.#explain(item, ctx).total;
+    }
+  }
+
+  #warnOnce(message: string, emit = true): void {
+    if (this.#warnings.length < 50 && !this.#warnings.includes(message)) {
+      this.#warnings.push(message);
+      if (emit) this.#emitter.emit("warning", message);
+    }
+  }
+
+  #warn(message: string): void {
+    if (this.#warnings.length < 50) this.#warnings.push(message);
+    this.#emitter.emit("warning", message);
   }
 
   /**
-   * Compute the trimmed view. Pure: it never mutates items.
-   *
-   * Algorithm:
-   * 1. Pinned items are always kept.
-   * 2. Non-pinned items are ranked worst-first by priority, then score, then
-   *    age, then id.
-   * 3. Items are removed from the worst end until both limits are satisfied.
-   * 4. If pinned items alone exceed the budget, they stay and the report shows
-   *    the overflow.
+   * Compute the trimmed view. Pure: it never mutates items. See
+   * {@link planTrim} for the passes.
    */
   #trim(origin: EvictionRecord["origin"]): TrimResult {
-    if (this.#tokenTotal <= this.#maxTokens && this.#items.length <= this.#maxItems) {
-      return {
-        keptIds: new Set(this.#items.map((item) => item.id)),
-        droppedItems: [],
-        dropped: [],
-      };
-    }
     const ctx = this.#scoreContext();
-    let usedTokens = this.#tokenTotal;
-    let usedCount = this.#items.length;
-    const ranked: RankedItem[] = this.#items
-      .filter((item) => !item.pinned)
-      .map((item) => ({ item, explanation: this.#explain(item, ctx) }));
-    ranked.sort(compareWorstFirst);
+    return planTrim({
+      items: this.#items,
+      totalTokens: this.#tokenTotal,
+      maxTokens: this.#maxTokens,
+      maxItems: this.#maxItems,
+      kindBudgets: this.#kindBudgets,
+      sectionBudgets: this.#sectionBudgets,
+      isProtected: (item) => this.#isProtected(item),
+      now: ctx.wallClock ?? this.#wallClock(),
+      explain: (item) => this.#explain(item, ctx),
+      ...(this.#rankByScore() ? { score: (item: ContextItem) => this.#score(item, ctx) } : {}),
+      origin,
+    });
+  }
 
-    const keptIds = new Set(this.#items.map((item) => item.id));
-    const droppedItems: ContextItem[] = [];
-    const dropped: EvictionRecord[] = [];
-    for (const entry of ranked) {
-      if (usedTokens <= this.#maxTokens && usedCount <= this.#maxItems) break;
-      const reason: EvictionRecord["reason"] = usedTokens > this.#maxTokens ? "token-budget" : "item-limit";
-      keptIds.delete(entry.item.id);
-      usedTokens -= entry.item.tokens;
-      usedCount -= 1;
-      droppedItems.push(entry.item);
-      dropped.push({
-        id: entry.item.id,
-        kind: entry.item.kind,
-        label: itemLabel(entry.item),
-        tokens: entry.item.tokens,
-        score: entry.explanation.total,
-        parts: entry.explanation.parts,
-        reason,
-        origin,
-      });
-    }
-    return { keptIds, droppedItems, dropped };
+  /**
+   * True when a trim could drop something: over a global limit, a kind
+   * sub-budget set, or an item with an expiry held. O(1) on the common path,
+   * so adding to a buffer with room left does not scan it.
+   */
+  #mayNeedTrim(): boolean {
+    if (this.#isOverBudget()) return true;
+    if (Object.keys(this.#kindBudgets).length > 0 || Object.keys(this.#sectionBudgets).length > 0) return true;
+    return this.#ensureIndex().expiring > 0;
   }
 
   #pruneOnAdd(): void {
     if (this.#deferTrim) return;
+    if (!this.#mayNeedTrim()) return;
     const trim = this.#trim("add");
     this.#applyDrops(trim.droppedItems, trim.dropped);
   }
@@ -1198,13 +1845,10 @@ export class ContextGuard {
     const used = items.reduce((sum, item) => sum + item.tokens, 0);
     const pinnedTokens = items.reduce((sum, item) => (item.pinned ? sum + item.tokens : sum), 0);
     const droppedTokens = dropped.reduce((sum, record) => sum + record.tokens, 0);
-    const droppedByReason: Record<EvictionRecord["reason"], number> = {
-      "token-budget": 0,
-      "item-limit": 0,
-      manual: 0,
-      "replaced-by-summary": 0,
-    };
-    for (const record of dropped) droppedByReason[record.reason] += 1;
+    const droppedByReason = emptyReasonCounts();
+    for (const record of dropped) {
+      if (record.reason in droppedByReason) droppedByReason[record.reason] += 1;
+    }
     return {
       items,
       dropped,
@@ -1226,8 +1870,19 @@ export class ContextGuard {
       goal: this.#goal,
       ...(summary ? { summary } : {}),
       droppedByReason,
-      warnings: [...this.#warnings],
+      warnings: this.#takeWarnings(),
     };
+  }
+
+  /**
+   * Warnings collected since the last report, deduplicated. Reading them
+   * clears them, so warnings raised while adding items (a throwing hook, a
+   * failing strategy) reach the next report instead of being lost.
+   */
+  #takeWarnings(): string[] {
+    const warnings = [...new Set(this.#warnings)];
+    this.#warnings = [];
+    return warnings;
   }
 
   /**
@@ -1239,13 +1894,50 @@ export class ContextGuard {
     return JSON.stringify(this.toJSON(), null, pretty ? 2 : 0);
   }
 
+  /**
+   * A deep copy of the current state, safe to keep while the guard changes.
+   * Pass it to {@link ContextGuard.restore} to roll back.
+   */
+  snapshot(): SerializedGuardState {
+    return JSON.parse(JSON.stringify(this.toJSON())) as SerializedGuardState;
+  }
+
+  /**
+   * Replace the buffer with a snapshot (or any state accepted by
+   * `fromState`/`fromJSON`). Items, pending evictions, summaries, the clock,
+   * the budget, the item limit, the goal and the importance spec come from the
+   * snapshot. The tokenizer, the callbacks, the hooks and the registered
+   * strategies stay. Token counts are recomputed.
+   *
+   * @param snapshot - State object or JSON string.
+   * @throws {@link StateMigrationError} or {@link StateParseError} for unusable state.
+   */
+  restore(snapshot: SerializedGuardState | string): void {
+    const state = typeof snapshot === "string" ? parseState(snapshot) : migrateState(snapshot);
+    const { maxTokens, maxItems } = state.options;
+    if (!Number.isFinite(maxTokens) || maxTokens <= 0) throw new InvalidBudgetError("Snapshot has an invalid maxTokens.");
+    const reserve = state.options.maxOutputTokens ?? 0;
+    this.#reserve = reserve > 0 && reserve < maxTokens ? reserve : 0;
+    this.#maxTokens = maxTokens - this.#reserve;
+    if (state.options.sectionBudgets) this.#sectionBudgets = resolveSectionBudgets(state.options.sectionBudgets);
+    this.#streaming.clear();
+    this.#maxItems = maxItems ?? Number.POSITIVE_INFINITY;
+    this.#goal = state.options.goal;
+    this.#importance = state.options.importance;
+    if (this.strategies.has(state.options.strategy)) this.#strategy = this.strategies.resolve(state.options.strategy);
+    this.#warnings = [];
+    this.#restore(state);
+  }
+
   /** The versioned state object, safe for `JSON.stringify`. */
   toJSON(): SerializedGuardState {
     return {
       version: STATE_VERSION,
       createdAt: this.#createdAt,
       options: {
-        maxTokens: this.#maxTokens,
+        maxTokens: this.#maxTokens + this.#reserve,
+        ...(this.#reserve > 0 ? { maxOutputTokens: this.#reserve } : {}),
+        ...(Object.keys(this.#sectionBudgets).length > 0 ? { sectionBudgets: { ...this.#sectionBudgets } } : {}),
         maxItems: Number.isFinite(this.#maxItems) ? this.#maxItems : null,
         strategy: this.#strategy.name,
         model: this.#model,
@@ -1254,6 +1946,9 @@ export class ContextGuard {
         weights: this.#weights,
         strategyOptions: this.#strategyOptions,
         ...(Number.isFinite(this.#maxItemTokens) ? { maxItemTokens: this.#maxItemTokens } : {}),
+        ...(this.#protectSystem ? { protectSystem: true } : {}),
+        ...(this.#dedupe !== false ? { dedupe: { ...this.#dedupe } } : {}),
+        ...(Object.keys(this.#kindBudgets).length > 0 ? { kindBudgets: { ...this.#kindBudgets } } : {}),
       },
       clock: this.#clock,
       items: this.#items.map((item) => ({ ...item, meta: { ...item.meta } }) as ContextItem),
@@ -1275,4 +1970,85 @@ export function deserialize(input: unknown, overrides: Partial<ContextGuardOptio
 }
 
 /** Item kind helpers used by reports and tests. */
+/**
+ * Handle for an item being streamed into a guard; see
+ * {@link ContextGuard.stream}.
+ */
+export class ContextStream {
+  /** Id of the streamed item. */
+  readonly id: string;
+  readonly #guard: ContextGuard;
+  readonly #end: () => ContextItem | undefined;
+  readonly #abort: () => boolean;
+  #closed = false;
+
+  /** @internal */
+  constructor(guard: ContextGuard, id: string, end: () => ContextItem | undefined, abort: () => boolean) {
+    this.#guard = guard;
+    this.id = id;
+    this.#end = end;
+    this.#abort = abort;
+  }
+
+  /** True until {@link ContextStream.end} or {@link ContextStream.abort} is called. */
+  get open(): boolean {
+    return !this.#closed && this.#guard.get(this.id) !== undefined;
+  }
+
+  /** The item as it is now, or `undefined` once it left the buffer. */
+  get item(): ContextItem | undefined {
+    return this.#guard.get(this.id);
+  }
+
+  /** Current token estimate of the item (0 once it left the buffer). */
+  get tokens(): number {
+    return this.item?.tokens ?? 0;
+  }
+
+  /**
+   * Append a chunk. Strings and `Uint8Array`s are accepted; bytes are decoded
+   * as UTF-8 with a streaming decoder, so a character split across chunks is
+   * never mangled.
+   *
+   * @returns The updated item, or `undefined` when the stream is closed.
+   */
+  append(chunk: string | Uint8Array): ContextItem | undefined {
+    if (this.#closed) return undefined;
+    const text = typeof chunk === "string" ? chunk : this.#decoder.decode(chunk, { stream: true });
+    return text.length > 0 ? this.#guard.appendText(this.id, text) : this.item;
+  }
+
+  readonly #decoder = new TextDecoder();
+
+  /** Close the stream; the item becomes evictable and the guard trims. */
+  end(): ContextItem | undefined {
+    if (this.#closed) return this.item;
+    const tail = this.#decoder.decode();
+    if (tail.length > 0) this.#guard.appendText(this.id, tail);
+    this.#closed = true;
+    return this.#end();
+  }
+
+  /** Close the stream and remove the item (recorded as a `manual` drop). */
+  abort(): boolean {
+    if (this.#closed) return false;
+    this.#closed = true;
+    return this.#abort();
+  }
+
+  /**
+   * Append every chunk of an (async) iterable, then end the stream. On an
+   * error the stream is ended with what arrived and the error is rethrown.
+   */
+  async consume(source: AsyncIterable<string | Uint8Array> | Iterable<string | Uint8Array>): Promise<ContextItem | undefined> {
+    try {
+      for await (const chunk of source as AsyncIterable<string | Uint8Array>) this.append(chunk);
+    } finally {
+      this.end();
+    }
+    return this.item;
+  }
+}
+
+/** Every item kind, in the order stats and reports list them. */
 export const ITEM_KIND_ORDER: readonly ItemKind[] = Object.freeze(["message", "file", "tool-result", "plan-step", "image"]);

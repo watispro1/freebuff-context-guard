@@ -120,7 +120,7 @@ export function parseDeviceStream(text: string): DeviceStream {
   // A whole JSON document wins over line-by-line parsing, so one array and one
   // JSONL stream both work without a format flag.
   let rawEvents: unknown[] = [];
-  let wholeDocument = false;
+  let wholeDocument: boolean;
   try {
     const parsed = JSON.parse(trimmed) as unknown;
     wholeDocument = true;

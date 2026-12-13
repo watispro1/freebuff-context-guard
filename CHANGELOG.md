@@ -4,6 +4,274 @@ All notable changes to this project are documented here. The format follows
 [Keep a Changelog](https://keepachangelog.com/en/1.1.0/), and this project uses
 [Semantic Versioning](https://semver.org/spec/v2.0.0.html).
 
+## [0.5.0] - 2026-12-13
+
+Minor release. Every 0.4.0 call keeps working and 0.4.0 state files load
+without changes, but token counts, some eviction outcomes, several type unions
+and a few required fields changed. Read **Compatibility** before upgrading a
+tight budget, and **Upgrading from 0.1.0** if you use the version on npm.
+
+### Highlights
+
+- `fitMessages()` / `fitMessagesAsync()`: trim a native OpenAI or Anthropic
+  message array in one call, tool calls kept with their results.
+- Model presets (`ContextGuard.forModel("gpt-4o")`, `--model claude-sonnet-4`)
+  with a response reserve (`maxOutputTokens`).
+- Sections with sub-budgets, `guard.stream()`, pluggable stores, the
+  `relevance` strategy and rolling summaries.
+- A monotonic lexical token estimator (worst under-count −16.7% instead of
+  −70% against `o200k_base`) and an exact-tokenizer hook.
+- TTL, dedupe, per-kind budgets, `explain()`, events and the `fcg inspect`,
+  `fit`, `bench`, `models`, `completion` and `doctor` commands.
+- 2.8× to >1000× faster adds, lookups and recalls on large buffers
+  (`bench/RESULTS.md`).
+
+### Fixed
+
+- **One oversized item flushed the whole buffer.** Adding an unpinned item
+  larger than the budget evicted every other item first (they ranked lower),
+  then the item itself, leaving an empty buffer. An item that can never fit
+  beside the protected items is now dropped on its own, with a `detail` that
+  says how many tokens it needed.
+- **Overlapping `compactAsync()` calls corrupted the token total.** Both calls
+  planned against the same items and subtracted their tokens twice, and the
+  summarizer ran twice. Async compaction now runs one call at a time per
+  guard, and drops only apply to items that are still held, so an item removed
+  while a summarizer runs is never counted twice.
+- **A summary larger than what it replaced pushed extra items out.** The
+  pinned summary forced a second trim that evicted items the budget had kept.
+  Summaries must now be smaller than the items they replace; otherwise the
+  fallback is tried, then the items are dropped with a warning.
+- **`unpin()` left the buffer over budget** until the next add (found by the
+  property tests). It now trims at once, like `setBudget()`.
+- **The token estimate under-counted code and data badly.** Against OpenAI
+  `o200k_base` the 0.4 heuristic counted JSON at about ½, indented code at ⅓
+  and hashes at ¼ of the real value (worst case −70%), while over-counting
+  Cyrillic by 2.7×. See **Changed** for the new estimator.
+- **The 0.4 heuristic was not monotonic under insertion.** Inserting a line
+  break could lower the count (12 → 10 tokens in a found case), which breaks
+  the binary search in `truncateContent()`. The new default is monotonic by
+  construction and has a property test.
+- **A lone high surrogate swallowed the next character** in the token count.
+- **Warnings raised while adding items were lost.** A failing strategy or a
+  throwing hook during add-time pruning, or the `compact()` summarizer
+  warning, was cleared by the next report before anyone saw it. Warnings now
+  wait for the next report.
+- **`recall()` kept a stale token count** after `setTokenizer()`.
+- **Restoring a state with repeated ids** made the copies unreachable by
+  `get()`, `remove()` and `pin()`. Later copies now get a `~2`, `~3` suffix.
+- **Unknown eviction reasons in a state file** produced a `NaN` key in
+  `droppedByReason`; unknown reasons and origins are now normalized. An
+  unusable `maxItems` (0, negative, fractional) in a state file now means
+  unlimited instead of a constructor error, and a non-positive `maxTokens`
+  is a `StateMigrationError`.
+- **CLI exit codes:** an unknown `--strategy` or an invalid budget exited `1`
+  (runtime); they are usage errors and exit `2`.
+- **The CLI ran when imported** by any script whose file name ended in
+  `cli.js`, `cli.mjs` or `fcg.js`. It now runs only when it is the process
+  entry point (`fcg`, `node dist/cli.js`, npm shims).
+- **The CLI crashed with `EPIPE`** when its output was piped into `head` or
+  another reader that closes early.
+- **CLI stdin decoding** joined chunks as strings, which could split a
+  multi-byte character across chunks; stdin is now decoded once.
+- **`exports` map types for `require`** pointed at `index.d.ts` instead of
+  `index.d.cts`.
+
+### Added
+
+- **`fitMessages()` / `fitMessagesAsync()`** take the caller's own OpenAI or
+  Anthropic message objects and return them untouched, in order, minus what
+  does not fit. A tool call and its results (OpenAI `tool_calls` + `tool`
+  messages, Anthropic `tool_use` + `tool_result`) form one group and are never
+  split. System messages and the last group are kept; `keepLast`,
+  `keepFirstUser`, `pin` and `priority` hooks; the Anthropic top-level
+  `system` prompt is counted; images use the fixed image cost; an Anthropic
+  result never starts with an assistant turn. The async variant replaces the
+  dropped messages with one summary message that fits.
+- **Model presets:** `MODEL_PRESETS` (28 models: GPT-4o/4.1/5, o3/o4,
+  Claude 3.5–4, Gemini 1.5–2.5, DeepSeek, Llama, Mistral, Qwen),
+  `resolveModelPreset()` (longest-prefix match), `BUDGET_PRESETS` and
+  `parseTokenCount()` (`128k`, `1.5m`, `200_000`). The table is static.
+- **Response reserve:** `maxOutputTokens` on the guard and on
+  `fitMessages()`. The input budget is `maxTokens - maxOutputTokens`
+  (`options.inputBudget`, `stats().reserved`, `setBudget({ maxOutputTokens })`,
+  saved in state). `ContextGuard.forModel(id, overrides)` sizes a guard from a
+  preset.
+- **Sections:** `section` on every add input, `sectionBudgets`,
+  `section()`, `clearSection()`, `setSectionBudget()`, `stats().bySection`
+  and the `section-budget` eviction reason.
+- **Streaming:** `guard.stream(input)` returns a `ContextStream`, a
+  protected item that grows chunk by chunk (strings, or UTF-8 bytes through a
+  streaming decoder), with `append()`, `end()`, `abort()` and
+  `consume(asyncIterable)`. `stats().streaming` counts open streams.
+- **Stores:** the `GuardStore` interface, `MemoryStore`, `saveGuard()` and
+  `loadGuard()`; `JsonFileStore` (atomic writes, encoded keys) in the new
+  `freebuff-context-guard/node` entry.
+- **`relevance` strategy** (built in) and `createRelevanceStrategy()`:
+  similarity to the goal blended with recency, with a pluggable synchronous
+  `similarity` hook; `lexicalSimilarity()` is the default.
+- **`createRollingSummarizer()`:** the guard passes the summaries it holds
+  back in, so there is one summary that grows by levels.
+- **Lexical token estimator** (`lexicalCount`, `LEXICAL_TUNING`), the new
+  default of `createHeuristicEstimator()`. It charges words, camelCase parts,
+  digit groups, punctuation runs, indentation, non-Latin scripts, CJK and emoji
+  separately, with a per-family scale (`TokenProfile.lexicalScale`).
+- **Exact-tokenizer hook:** `createTokenizerEstimator({ name, encode | count,
+  cacheSize, fallback, onError })` with an LRU cache, a heuristic fallback that
+  never throws, and `stats()` / `clearCache()`.
+- **TTL:** `ttlMs` and `expiresAt` on every add input, a `clock` option, and
+  the `expired` eviction reason. Items carry `expiresAt` / `addedAt`, and both
+  are saved in state.
+- **Scoring:** `priority` and `ttl` strategies, `priority` and `ttl` weights
+  in `composite` (default `0`), and `createWeightedStrategy()` to blend any
+  strategies with normalized weights.
+- **Protected system messages:** `protectSystem` and `isProtected(id)`.
+- **Dedupe:** the `dedupe` option (exact and near duplicates by word 3-gram
+  Jaccard, newest copy wins and inherits pin and priority), `guard.dedupe()`,
+  the `duplicate` reason, and the `dedupe` module helpers.
+- **Per-kind sub-budgets:** `kindBudgets` and the `kind-budget` reason.
+- **Events and history:** `on()` / `off()` for `add`, `evict`, `summarize`
+  and `warning`; `evictionHistory()` with `historyLimit`; `at` and `detail` on
+  eviction records.
+- **`explain(id?)`:** readable kept / would-drop / dropped explanations, plus
+  `describeReason()` and `buildExplanations()`. `explainBudget()` decisions
+  gained `protected` and `detail`.
+- **Summarizer fallback:** `fallbackSummarizer`, `summarizerTimeoutMs`,
+  `createExtractiveSummarizer()` (deterministic, no model) and support for
+  synchronous summarizers.
+- **Stats:** `stats()` gained `budget`, `maxItems`, `remaining`,
+  `utilization`, `overBudget`, `protected`, `protectedTokens`, `byKind`,
+  `bySection`, `reserved`, `streaming`, lifetime `evictions`, `summaries`,
+  `offloaded`, `expiring` and `estimator`.
+- **Snapshots:** `snapshot()` and in-place `restore()`.
+- **`planTrim()`**, the eviction planner as a pure function, with backfill of
+  small items into the room a large drop leaves; `compareWorstFirst()` and
+  the `Ranked` type.
+- **CLI:** `fcg fit` (JSON message array or request object in, the same JSON
+  minus what does not fit out; `--report`, `--chat`, `--keep-last`,
+  `--keep-first-user`), `fcg bench`, `fcg models`, `fcg completion
+  bash|zsh|fish`, `fcg inspect` (dry-run plan with a utilization bar,
+  reserve, per-reason totals and by-kind / by-section tables), `fcg doctor`,
+  `fcg help <command>`; `--budget` (alias of `--tokens`, accepts `8000`,
+  `128k`, `1m` and preset names), `--model <preset|family>`, `--max-output`
+  / `--reserve`, `--flag=value`, `--dedupe`, `--kind-budget kind=n`,
+  `--protect-system`, `--strict` (exit `3` on overflow), JSON errors on
+  stderr with `--json`, and the config keys `dedupe`, `protectSystem`,
+  `kindBudgets` and `strict`. `run`, `parseArgs`, `helpText`, `exitCodeFor`,
+  `completionScript` and `EXIT_CODES` are exported from
+  `freebuff-context-guard/cli`.
+- **Examples:** `examples/` gained quick-start, exact-tokenizer,
+  summarize-with-fallback, TTL/dedupe/budgets, events/explain and
+  snapshot/restore scripts, and a CLI page. The test suite runs every script.
+- **Tooling:** ESLint (flat config, typescript-eslint), `npm run lint`,
+  `npm run test:coverage` (v8), `scripts/check-dist.mjs` (entry files, ESM/CJS
+  parity, CLI shebang and version), `npm run check:types` (are-the-types-wrong
+  on the packed tarball), `npm run smoke` (installs the tarball in a temp
+  project: ESM import, CJS require, `tsc` NodeNext types, `fcg --help`),
+  `npm run docs` (TypeDoc into `docs/api/`, not committed),
+  `npm run bench:perf` (tinybench) and `publishConfig.access = public`.
+  `npm run calibrate` compares both algorithms with `o200k_base` and
+  `cl100k_base` on 30 samples. Property-based and fuzz tests (fast-check).
+
+### Changed
+
+- The default estimator is `lexical`. Against `o200k_base` with the `gpt`
+  profile its mean error is +13.6% and its worst under-count −16.7% (2 of 30
+  samples under-counted), where the 0.4 estimator had a worst under-count of
+  −70% (12 of 30). The `generic` and `claude` profiles never under-counted
+  `o200k_base` in the calibration set. `algorithm: "char-ratio"`, or passing
+  `proseCharsPerToken` / `codeCharsPerToken`, keeps the 0.4 behaviour; that
+  estimator is named `heuristic:<family>:char-ratio`.
+- Eviction backfills: after the global pass, dropped items come back best
+  first when they fit.
+- **Performance** (`bench/RESULTS.md`, 1k / 10k / 100k items): `get()`,
+  duplicate-id checks, `recall()` and the offload store use Maps; adding to a
+  buffer with room left skips the trim in O(1); eviction pulls victims from a
+  binary heap when few items go and sorts once when many go; built-in
+  strategies rank with `score()` and only `explain()` dropped items. Adds
+  with room left and lookups are >100× faster on large buffers, evicting adds
+  2.8–9.9×; bulk `export` / `compact` are unchanged or faster.
+- The trim planner, summarizer helpers, duplicate helpers, explanations and
+  the event emitter moved to their own modules (`trim`, `summarize`,
+  `dedupe`, `explain`, `events`); `buffer.ts` uses them.
+- The CLI (`dist/cli.js`, `dist/cli.cjs`) imports the library from the
+  package's main entry instead of bundling its own copy: each CLI file went
+  from ~209 kB to ~44 kB, and the packed tarball from 276.3 kB to 198.1 kB
+  (1.1 MB to 768 kB unpacked). `check:dist` fails if the CLI bundles the
+  library again. CLI behaviour and exit codes are unchanged.
+- Every public export has TSDoc; TypeDoc runs with no validation warnings.
+- CI runs lint, typecheck, build, tests, `check:dist` and `npm pack --dry-run`
+  on Node 20, 22 and 24, plus a coverage job and a package job
+  (are-the-types-wrong and the tarball smoke test); the required `verify`
+  check aggregates them.
+- 117 new tests (235 total).
+
+### Compatibility (vs 0.4.0)
+
+- `EvictionReason` gained `kind-budget`, `section-budget`, `expired` and
+  `duplicate`; `droppedByReason` and `stats().evictions` have eight keys.
+- `ResolvedContextGuardOptions` gained required `sectionBudgets`,
+  `maxOutputTokens`, `inputBudget`, `protectSystem`, `dedupe`, `kindBudgets`
+  and more; `GuardStats` gained the required fields listed under **Added**.
+  Code that builds these objects by hand (mocks, fakes) must add them.
+- `options.maxTokens` is the configured window; trimming uses
+  `options.inputBudget` (`maxTokens - maxOutputTokens`), which is also
+  `stats().budget`. Without `maxOutputTokens` the two are equal.
+- `CompositeWeights` gained optional `priority` and `ttl`;
+  `DEFAULT_COMPOSITE_WEIGHTS` and `options.weights` include them as `0`.
+- `strategies.names()` includes `priority`, `ttl` and `relevance`.
+- `Summarizer` may return a value synchronously.
+- Token counts differ from 0.4 (see **Changed**).
+- No runtime dependency was added. Node.js 20 or newer, as before.
+
+### Breaking vs earlier 0.5.0 drafts
+
+For anyone who tested a pre-release build of this branch (PR #13 round 1):
+
+- `EvictionReason` gained `section-budget`. An exhaustive `switch` needs a
+  case for it, and `droppedByReason` has eight keys, not seven.
+- `unpin()` may evict immediately: it now trims at once when the buffer is
+  over budget, instead of waiting for the next add.
+- `ResolvedContextGuardOptions` has new required fields (`sectionBudgets`,
+  `maxOutputTokens`, `inputBudget`) and `GuardStats` has new required fields
+  (`bySection`, `reserved`, `streaming`).
+- `relevance` is a built-in strategy. A custom strategy registered under that
+  name now replaces the built-in one, and `strategies.names()` lists it.
+- CLI `--tokens` goes through `parseTokenCount()`: `8k`, `1.5m`, `200_000`
+  and preset names are accepted, and fractional values are floored
+  (`--tokens 1.5` means `1`) instead of exiting `2`.
+- `setBudget()` throws `InvalidBudgetError` when `maxOutputTokens` would be
+  at or above the window (the input budget would be zero or less), and the
+  constructor does the same.
+
+### Upgrading from 0.1.0 (the version on npm)
+
+0.2.0–0.4.0 were never published, so an npm upgrade jumps from 0.1.0 straight
+to 0.5.0. The 0.1.0 API and state files keep working; these are the changes
+that can break a build or change results:
+
+- **Token counts differ.** The default estimator is new (code and JSON count
+  higher, prose and Cyrillic lower), so the same budget keeps a different
+  set of items. Use `algorithm: "char-ratio"` for the old numbers.
+- **Type unions grew.** `EvictionReason` went from four reasons to eight and
+  `ItemKind` gained `"image"`; exhaustive `switch` statements need new cases.
+- **New required fields** in `ExportReport` (`droppedByReason`),
+  `GuardStats` and `ResolvedContextGuardOptions`. Only code that constructs
+  these objects itself is affected.
+- **Eviction order** is priority, then score, then age, then id. With no
+  priorities set it matches 0.1.0, but backfill can now keep small items a
+  large drop made room for, and an oversized item is dropped alone.
+- **`unpin()` and `setBudget()` trim at once**, and `setBudget()` /
+  the constructor throw when `maxOutputTokens` leaves no input budget.
+- **CLI:** unknown `--strategy` and invalid budgets exit `2` (was `1`);
+  `fcg` no longer runs when another script named `cli.js` imports it; pins
+  are applied after the whole input is read; budgets accept `128k`-style
+  values; and `fit`, `inspect`, `models`, `bench`, `completion` and
+  `doctor` are reserved command names (a file with one of those names needs
+  `./` or `--input`).
+- **Packaging:** types now resolve per condition (`.d.cts` for `require`),
+  source maps are no longer shipped, and there is a new `./node` entry.
+
 ## [0.4.0] - 2026-12-10
 
 Additive release. Every 0.3.0 call keeps working, and 0.3.0 state files load

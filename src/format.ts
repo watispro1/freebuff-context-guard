@@ -242,8 +242,23 @@ export function fromAnthropicMessages(input: unknown, system?: string | readonly
 
 /** One part in an OpenAI vision message. */
 export type OpenAIContentPart =
-  | { type: "text"; text: string }
-  | { type: "image_url"; image_url: { url: string; detail?: "low" | "high" | "auto" } };
+  | {
+      /** Part type. */
+      type: "text";
+      /** Text content. */
+      text: string;
+    }
+  | {
+      /** Part type. */
+      type: "image_url";
+      /** Image reference. */
+      image_url: {
+        /** Image URL or data URL. */
+        url: string;
+        /** Vision detail level. */
+        detail?: "low" | "high" | "auto";
+      };
+    };
 
 /** One OpenAI chat message whose content may hold text and image parts. */
 export interface OpenAIVisionMessage {
@@ -260,7 +275,12 @@ export interface GeminiPart {
   /** Text part. */
   text?: string;
   /** Remote file part, used for images. */
-  fileData?: { mimeType: string; fileUri: string };
+  fileData?: {
+    /** Media type, for example `image/png`. */
+    mimeType: string;
+    /** URI of the file. */
+    fileUri: string;
+  };
 }
 
 /** One Gemini content block. */
@@ -274,7 +294,10 @@ export interface GeminiContent {
 /** Gemini `generateContent` request parts produced by {@link toGeminiPayload}. */
 export interface GeminiPayload {
   /** System instruction, joined from every system message. */
-  systemInstruction?: { parts: GeminiPart[] };
+  systemInstruction?: {
+    /** System prompt parts. */
+    parts: GeminiPart[];
+  };
   /** Turns in order. */
   contents: GeminiContent[];
 }

@@ -1,774 +1,232 @@
 # freebuff-context-guard
 
-A budget-bounded context and memory buffer for AI coding agents.
+Keep an AI agent's context inside the model's window.
 
-An LLM has a fixed context window. An agent keeps producing messages, file
-excerpts, tool results and plan steps. At some point the context is too large
-and something must go. This package does that job:
+An agent keeps producing messages, file excerpts, tool results and plan steps,
+and the model's window is fixed. This package decides what stays: it enforces a
+hard token budget, drops the least useful items first (or summarizes them), never
+splits a tool call from its result, never drops what you pinned, and tells you
+exactly what it dropped and why.
 
-- holds typed context items,
-- enforces a hard token budget and an item limit,
-- drops the least useful items first, or replaces them with a summary,
-- never drops pinned items,
-- explains exactly what was kept, what was dropped and why.
-
-Zero runtime dependencies. ESM and CJS. TypeScript types included. Node.js 20+
-and Deno. MIT licensed, Copyright (c) 2026 Alteric Turner.
-
----
-
-## Quick start
-
-```bash
-npm install freebuff-context-guard
-```
-
-```ts
-import { ContextGuard, toOpenAIMessages } from "freebuff-context-guard";
-
-const guard = new ContextGuard({
-  maxTokens: 6000,
-  maxItems: 60,
-  strategy: "composite",
-  model: "gpt",
-  goal: "Fix the failing auth test",
-  importance: {
-    paths: ["src/auth.ts"],
-    symbols: ["parseToken"],
-    terms: ["401", "token"],
-  },
-});
-
-guard.addMessage({ role: "system", content: "You are a coding agent.", pinned: true });
-guard.addPlanStep({ content: "Reproduce the failing test", status: "active", pinned: true });
-guard.addFileChunk({
-  path: "src/auth.ts",
-  content: "export function parseToken(input: string) { return null; }",
-  startLine: 10,
-  endLine: 20,
-  symbol: "parseToken",
-});
-guard.addMessage({ role: "user", content: "The login test fails with 401." });
-guard.addToolResult({ tool: "shell", content: "1 failing test", isError: true });
-
-const messages = toOpenAIMessages(guard.export());
-const report = guard.exportWithReport();
-
-console.log(messages.length, report.tokens.used, report.dropped.length);
-```
-
-`export()` is a non-destructive view. Use `compact()` or `compactAsync()` when
-you want the over-budget items removed from the buffer.
-
-**Two-minute tour:** add items → call `export()` or a provider adapter → inspect
-`exportWithReport()` when something is missing. Pin the system prompt, the task
-and the files that matter with `pinned: true` or `pin()`.
-
----
+- **Two ways in:** `fitMessages()` trims your own OpenAI or Anthropic message
+  array in one call; `ContextGuard` is a long-lived buffer with typed items,
+  priorities, TTLs, dedupe, sections and sub-budgets.
+- **Model presets:** `gpt-4o`, `claude-sonnet-4`, `gemini-2.5-pro` and 25 more
+  set the window, reserve room for the response and pick the token profile.
+- **Explainable:** `explain()`, eviction events and history, `stats()`, and a
+  dry-run `fcg inspect`.
+- **No model needed** to count tokens (a monotonic lexical estimator), or plug in
+  your exact tokenizer through a cached hook.
+- Zero runtime dependencies. ESM and CJS with types. Node.js 20+ and Deno. MIT.
 
 ## Install
 
-### npm (Node.js 20+)
-
 ```bash
 npm install freebuff-context-guard
 ```
 
-```ts
-import { ContextGuard } from "freebuff-context-guard";        // ESM
-```
+Deno: `import { ContextGuard } from "npm:freebuff-context-guard";`
 
-```js
-const { ContextGuard } = require("freebuff-context-guard");   // CommonJS
-```
-
-Types are bundled. The `exports` map selects `dist/index.js` for `import` and
-`dist/index.cjs` for `require`.
-
-### Deno
-
-```bash
-deno add npm:freebuff-context-guard
-```
-
-```ts
-import { ContextGuard } from "npm:freebuff-context-guard";
-```
-
-The library modules use no Node built-ins. Only the CLI imports `node:fs`
-and `node:process`. The config parser is pure and runs anywhere.
-
-```bash
-deno run -A npm:freebuff-context-guard/cli --help
-```
-
----
-
-## CLI
-
-The package installs an `fcg` binary.
-
-```bash
-# Trim a JSONL agent trace to 4000 tokens and print prompt text
-fcg trace.jsonl --tokens 4000
-
-# Read a JSON export from stdin and print the full report
-cat trace.json | fcg --strategy composite --json --pretty
-
-# Pin the file under test, give the pins a priority, explain the accounting
-fcg trace.jsonl --tokens 2000 --pin src/auth.ts --pin-priority 5 --explain
-```
-
-Run `fcg --help` for the same list.
-
-### Flags
-
-| Flag | Meaning | Default |
-| --- | --- | --- |
-| `-i, --input <file>` | Read the transcript from a file. `-` means stdin. | stdin |
-| `-f, --format <fmt>` | `json`, `jsonl`, `auto` or `device` | `auto` |
-| `-s, --strategy <name>` | `recency-role`, `importance`, `semantic`, `composite`, or a name from `--load` state | `recency-role` |
-| `--tokens <n>` | Hard token budget | `4000` |
-| `--max-items <n>` | Maximum exported items | unlimited |
-| `--max-item-tokens <n>` | Cut one file excerpt or tool result to n content tokens | none |
-| `--offload <n>` | Keep the last n dropped items for recall | `0` |
-| `--replace-files` | Keep only the newest excerpt per file path | off |
-| `--pin <path>` | Pin file items that match a path. Repeatable. | none |
-| `--pin-symbol <name>` | Pin items that contain a symbol. Repeatable. | none |
-| `--term <word>` | Pin items that contain a term. Repeatable. | none |
-| `--pin-priority <n>` | Priority to set on matched pins | `0` |
-| `--goal <text>` | Goal string for semantic scoring | none |
-| `--model <family>` | `gpt`, `claude`, `deepseek`, `llama`, `gemini`, `mistral`, `qwen`, `generic` | `generic` |
-| `-o, --out <fmt>` | `text` or `json` | `text` |
-| `--json` | Same as `--out json` | off |
-| `--pretty` | Indent JSON output | off |
-| `--explain` | Print token accounting to stderr | off |
-| `--save <file>` | Save state JSON after export | none |
-| `--load <file>` | Load state JSON before ingesting | none |
-| `-c, --config <file>` | Use this config file | discovered |
-| `--no-config` | Do not search for a config file | off |
-| `-h, --help` | Print help | |
-| `-v, --version` | Print the version | |
-
-`--` ends flag parsing. After it, every argument is treated as the input file.
-
-### Config file
-
-`fcg` searches the working directory and its parents for `.fcgrc`,
-`.fcgrc.json` or `fcg.config.json`. JSON comments (`//` and `/* */`) are
-allowed. Flags override config values.
-
-```jsonc
-{
-  // .fcgrc
-  "tokens": 4000,
-  "maxItems": 40,
-  "maxItemTokens": 800,
-  "offload": 50,
-  "replaceFiles": false,
-  "strategy": "composite",
-  "model": "gpt",
-  "goal": "fix the auth test",
-  "format": "auto",
-  "out": "text",
-  "pretty": false,
-  "explain": true,
-  "pin": ["src/auth.ts", "test/auth.test.ts"],
-  "pinSymbols": ["parseToken"],
-  "terms": ["401"],
-  "pinPriority": 3
-}
-```
-
-Accepted aliases: `maxTokens` / `max-tokens` / `budget` for `tokens`;
-`max-items` for `maxItems`; `max-item-tokens` for `maxItemTokens`;
-`replace-files` for `replaceFiles`; `pins` / `paths` for `pin`; `pin-symbols` /
-`symbols` for `pinSymbols`; `pin-priority` for `pinPriority`; `output` for
-`out`. Unknown keys are an error, so a typo cannot silently change a budget.
-
-### Input shapes
-
-The CLI accepts:
-
-- a JSON array of entries;
-- a JSON object with `items`, `messages`, `events` or `trace`;
-- JSONL: one entry per line, blank lines and `//` or `#` comments skipped;
-- an OpenAI or Anthropic transcript: `role`/`content`, `tool_calls`,
-  `tool_use`, `tool_result`, `thinking` and `image` blocks are flattened;
-- normalized items: `{ "kind": "file", "path": "...", "content": "..." }`,
-  `{ "kind": "tool-result", "tool": "...", "content": "..." }`,
-  `{ "kind": "plan-step", "step": 1, "content": "..." }`,
-  `{ "kind": "message", "role": "user", "content": "..." }`;
-- agent events: `{ "type": "tool_result", "tool": "shell", "content": "..." }`.
-
-`meta`, `start`, `end`, `done` and `usage` lines are skipped. Entries with empty
-content produce a warning on stderr.
-
-The `--json` output is the full `ExportReport` plus `"format": "json"`:
-
-```json
-{
-  "format": "json",
-  "items": [{ "id": "cg_1", "kind": "message", "role": "system", "content": "You are a coding agent.", "tokens": 12, "pinned": true, "priority": 0 }],
-  "dropped": [
-    {
-      "id": "cg_7",
-      "kind": "message",
-      "label": "assistant",
-      "tokens": 240,
-      "score": 0.21,
-      "parts": { "recencyRole": 0.45, "importance": 0, "semantic": 0.1 },
-      "reason": "token-budget",
-      "origin": "export"
-    }
-  ],
-  "tokens": { "budget": 4000, "used": 3810, "pinned": 120, "dropped": 240, "overflow": 0, "estimator": "heuristic:gpt" },
-  "itemCount": { "limit": 40, "included": 18, "dropped": 1 },
-  "strategy": "composite",
-  "model": "gpt",
-  "goal": "fix the auth test",
-  "droppedByReason": { "token-budget": 1, "item-limit": 0, "manual": 0, "replaced-by-summary": 0 },
-  "warnings": []
-}
-```
-
-### Exit codes
-
-| Code | Meaning |
-| --- | --- |
-| `0` | success |
-| `1` | runtime error: unreadable file, bad state file |
-| `2` | usage error, invalid config, or invalid transcript |
-
----
-
-## How it works
-
-### Items
-
-Every item has `id`, `kind`, `tokens`, `seq`, `pinned`, `priority` and `meta`.
-Kinds:
-
-| Kind | Extra fields |
-| --- | --- |
-| `message` | `role` (`system`, `user`, `assistant`, `tool`), `content`, `name?` |
-| `file` | `path`, `content`, `startLine?`, `endLine?`, `symbol?` |
-| `tool-result` | `tool`, `content`, `isError?` |
-| `plan-step` | `content`, `step`, `status?` (`pending`, `active`, `done`) |
-| `image` | `url`, `content` (caption), `mediaType?`, `detail?` (`low`, `high`, `auto`) |
-
-Add with `addMessage`, `addFileChunk`, `addToolResult`, `addPlanStep`, `addImage`,
-or the discriminated union `add({ kind: "file", ... })`. Every add method returns
-the created item and rejects malformed data with a typed error.
-
-### Budget rules
-
-1. Pinned items are always exported, in insertion order.
-2. The remaining items are ranked worst-first: lower `priority`, then lower
-   strategy score, then older `seq`, then `id`. The order is deterministic.
-3. Items are removed from the worst end until the token budget and the item
-   limit are both met.
-4. If pinned items alone exceed the budget, they stay and the report shows
-   `tokens.overflow`.
-
-The guard never throws while evicting. Every drop is a record.
-
-### Priority
-
-Priority is a simple integer band that outranks the scoring strategy. Use it
-for "this must survive longer" without pinning:
-
-```ts
-guard.addMessage({ role: "user", content: "The failing test", priority: 5 });
-guard.addFileChunk({ path: "src/auth.ts", content: "...", priority: 3 });
-guard.setPriority(item.id, 2);
-guard.pin(item.id, { priority: 10 });
-guard.pinMatching({ path: "src/auth.ts" }, { priority: 4 });
-```
-
-### Large items, repeated reads and recall
-
-Three options cut the tokens that agents waste most:
-
-- `maxItemTokens` cuts one file excerpt or tool result to a content token limit.
-  The head and the tail stay, the middle becomes `… [truncated] …`, and the item
-  gets `meta.truncated` and `meta.originalTokens`.
-- `replaceFileChunk()` removes older excerpts of the same path before it adds
-  the new one, so a re-read does not keep many copies of the file.
-- `offload` keeps the last N dropped items. `recall(id)` puts one back with a
-  new sequence number, and `clearOffload()` forgets them.
-
-```ts
-const guard = new ContextGuard({ maxTokens: 6000, maxItemTokens: 800, offload: 50 });
-
-guard.addToolResult({ tool: "shell", content: hugeOutput });   // cut to 800 content tokens
-guard.replaceFileChunk({ path: "src/auth.ts", content: currentText });
-
-const dropped = guard.droppedItems();
-if (dropped[0]) guard.recall(dropped[0].id);
-```
-
-The truncation is applied when the item is added. The full text is not kept.
-Offloaded items are not saved in state.
-
-### Images and device streams
-
-An `image` item stores a link, a caption and a detail hint, not the pixels. The
-token cost is fixed per detail level, so a screenshot can be budgeted, pinned
-and dropped like any other item. `IMAGE_TOKEN_COST` holds the numbers: 85 for
-`low`, 340 for `auto` and 765 for `high`.
-
-```ts
-guard.addImage({ url: "https://example.com/login.png", content: "login screen", detail: "high" });
-guard.add({ kind: "image", url: "shot.png", pinned: true });
-```
-
-A device stream is a list of short text events from anything that can send
-text: a phone, a watch, an accessibility keyboard, or a brain-computer
-interface such as Neuralink. Neuralink publishes no public API, so this adapter
-takes plain JSON instead of a vendor call.
-
-```ts
-import { deviceEventsToInputs, parseDeviceStream } from "freebuff-context-guard";
-
-const { entries, warnings } = deviceEventsToInputs([
-  { text: "open the failing test", intent: "command", source: "n1" },
-  { text: "signal lost", intent: "error", source: "n1" },
-]);
-for (const entry of entries) guard.add(entry);
-
-// Or parse JSON or JSONL text first.
-const stream = parseDeviceStream('{"text":"note","intent":"note"}');
-```
-
-`command` and `note` become user messages. `error` becomes a tool result with
-`isError: true`. Each item carries `meta.deviceEvent`, `meta.intent` and, when
-known, `meta.device` and `meta.at`. The CLI reads the same text with
-`--format device`.
-
-### Deferred trimming and streaming
-
-By default, `add()` trims immediately. Set `deferTrim: true` to ingest first and
-trim later. A caller can then pin items after ingestion. `export*()` still
-returns a trimmed view; only `compact*()` removes items from the buffer.
-
-```ts
-const guard = new ContextGuard({ maxTokens: 4000, deferTrim: true });
-for (const entry of transcript) guard.add(entry);
-guard.pinMatching({ path: "src/auth.ts" });
-const report = guard.exportWithReport();   // buffer unchanged
-
-// Stream tokens into one assistant message.
-const reply = guard.addMessage({ role: "assistant", content: "" });
-guard.appendText(reply.id, "First ");
-guard.appendText(reply.id, "second ");
-```
-
-The CLI uses `deferTrim`, so `--pin` never loses its match to add-time pruning.
-
-### Budget plan and report
-
-```ts
-const plan = guard.explainBudget();
-// plan.items: [{ id, kind, label, tokens, score, parts, priority, pinned, decision, reason }]
-// plan.keep / plan.drop: ids
-// plan.tokens / plan.itemCount: accounting
-```
-
-`exportWithReport(options?)` returns the report but leaves the buffer alone.
-Drops are accumulated until you read them. Pass `{ consumeEvictions: true }` to
-clear the log after the report:
-
-```ts
-const report = guard.exportWithReport({ consumeEvictions: true });
-```
-
-`ExportReport` also gives `droppedByReason`, so a UI can say "4 items left the
-token budget, 1 was removed by hand".
-
----
-
-## Strategies
-
-Select by name at runtime, or pass an instance:
-
-```ts
-guard.setStrategy("importance");
-guard.strategies.register(myStrategy);   // custom name
-guard.setStrategy("my-strategy");
-```
-
-| Strategy | What it optimizes for |
-| --- | --- |
-| `recency-role` | Recent turns and important roles. The default. |
-| `importance` | Caller-supplied paths, symbols and terms. |
-| `semantic` | Similarity to the current `goal` string. |
-| `composite` | Weighted mean of the three above. |
-
-### `recency-role`
-
-`score = 0.6 * 2^(-age/halfLife) + 0.4 * roleWeight`
-
-Role weights: system `1`, user `0.8`, file `0.75`, image `0.7`, plan step
-`0.65`, tool result `0.5`, assistant `0.4`. Configure with
-`strategyOptions: { halfLife, recencyWeight, roleWeight, weights }`.
-
-### `importance`
-
-| Match | Score |
-| --- | --- |
-| exact path (`src/auth.ts`) | `1.0` |
-| path suffix (`packages/app/src/auth.ts`) | `0.9` |
-| file name (`auth.ts`) | `0.75` |
-| symbol (`parseToken`) | `0.7` |
-| term (`401`) | `0.3` |
-
-Matching is case-insensitive and word-boundary aware. A capped bonus is added
-when more than one kind of match hits.
-
-### `semantic`
-
-Two paths:
-
-- **Approximate, default:** hashed bag-of-words cosine similarity. Lowercased
-  words, camelCase and `_` splitting, stop words removed, signed FNV-1a hashing
-  into a 512-dimension vector. It catches shared vocabulary, **not meaning**.
-  Synonyms and paraphrases score low.
-- **Embedding provider, optional:** pass `embedder` with an async `embed(texts)`
-  method. `exportAsync()`, `exportWithReportAsync()` and `compactAsync()` embed
-  the goal and the items, then cache cosine scores per goal.
-
-```ts
-const guard = new ContextGuard({
-  maxTokens: 4000,
-  strategy: "semantic",
-  goal: "fix token refresh",
-  embedder: {
-    name: "local-minilm",
-    async embed(texts) {
-      return await myLocalModel.embed(texts); // one vector per text
-    },
-  },
-});
-```
-
-A failed preparation is reported as a warning, then the hashed fallback scores
-are used.
-
-### `composite`
-
-Weighted mean. Defaults: `recencyRole 0.45`, `importance 0.30`,
-`semantic 0.25`. Weights are normalized, so they need not sum to 1.
-
-### Custom strategy
-
-```ts
-const myStrategy = {
-  name: "errors-first",
-  score(item, ctx) {
-    const text = item.content ?? "";
-    return /error|failed|exception/i.test(text) ? 1 : 0.2;
-  },
-  explain(item, ctx) {
-    const total = this.score(item, ctx);
-    return { total, parts: { errorSignal: total } };
-  },
-};
-
-const guard = new ContextGuard({
-  maxTokens: 4000,
-  strategies: [myStrategy],
-  strategy: "errors-first",
-});
-```
-
-Strategies run synchronously. Optional async setup goes in `prepare()`.
-
----
-
-## Summarize instead of dropping
-
-A summarizer is the only async part of the core. With a summarizer configured,
-`add()` does not prune by itself. Trimming waits for `compactAsync()` or
-`exportWithReportAsync()`, so the dropped items can be summarized.
-
-```ts
-const guard = new ContextGuard({
-  maxTokens: 3000,
-  summarizer: async ({ items, tokens, budget, goal }) => {
-    const text = items.map((item) => item.content).join("\n");
-    return await myModel(`Summarize in 120 words. Budget: ${budget} tokens.\n${text}`);
-  },
-});
-
-const report = await guard.exportWithReportAsync({ consumeEvictions: true });
-// report.summary = { id, tokens, replaced, replacedTokens }
-```
-
-The summary is stored as a pinned system message with `meta.summary = true`.
-If the summarizer throws or returns empty text, the guard records a warning and
-drops the items. It never throws on an eviction path.
-
----
-
-## Provider adapters
-
-Pure format converters. No network calls.
-
-```ts
-import {
-  toOpenAIMessages,
-  toAnthropicPayload,
-  fromOpenAIMessages,
-  fromAnthropicMessages,
-} from "freebuff-context-guard";
-
-const openaiMessages = toOpenAIMessages(guard.export());
-// [{ role: "system" | "user" | "assistant", content }]
-
-const anthropic = toAnthropicPayload(guard.export());
-// { system: "...", messages: [{ role: "user" | "assistant", content }] }
-// System messages are lifted out. Consecutive same-role turns are merged.
-
-const openaiEntries = fromOpenAIMessages(request.messages);
-const anthropicEntries = fromAnthropicMessages(request); // { system, messages }
-for (const entry of anthropicEntries) guard.add(entry);
-```
-
-`toChatMessages()` returns the minimal `{ role, content, name? }` shape. Tool
-messages and non-message items become `user` blocks with a header, because chat
-APIs only accept system/user/assistant turns.
-
-### Gemini, Mistral and vision
-
-```ts
-import {
-  toGeminiPayload,
-  fromGeminiContents,
-  toMistralMessages,
-  fromMistralMessages,
-  toOpenAIVisionMessages,
-} from "freebuff-context-guard";
-
-const gemini = toGeminiPayload(guard.export());
-// { systemInstruction: { parts }, contents: [{ role: "user" | "model", parts }] }
-// An image item becomes a fileData part, with the caption as a text part.
-
-const back = fromGeminiContents(gemini);             // AddItemInput[]
-const mistral = toMistralMessages(guard.export());   // OpenAI-style roles
-const fromMistral = fromMistralMessages(mistral);
-
-const vision = toOpenAIVisionMessages(guard.export());
-// Text stays a string. An image becomes an image_url part.
-```
-
-`toOpenAIMessages()` and `toMistralMessages()` keep the plain text shape, so an
-image is rendered as `[image <url>]`. Use `toOpenAIVisionMessages()` or the
-Gemini adapter when the model accepts real image parts.
-
----
-
-## Integration examples
-
-### Generic agent loop
+## Quick start
 
 ```ts
 import { ContextGuard, toOpenAIMessages } from "freebuff-context-guard";
 
-const guard = new ContextGuard({
-  maxTokens: 8000,
-  strategy: "composite",
-  model: "gpt",
-  goal: "fix the failing test",
-  importance: { paths: ["src/auth.ts"], symbols: ["parseToken"] },
-});
-guard.addMessage({ role: "system", content: SYSTEM_PROMPT, pinned: true });
-
-for (const turn of turns) {
-  guard.addMessage({ role: turn.role, content: turn.text });
-
-  for (const call of turn.toolCalls) {
-    const output = await runTool(call);
-    guard.addToolResult({ tool: call.name, content: output.text, isError: output.failed });
-  }
-
-  const reply = await llm.chat(toOpenAIMessages(guard.export()));
-  guard.addMessage({ role: "assistant", content: reply.text });
-}
-```
-
-### FreeBuff-style agent
-
-```ts
-import { ContextGuard, fromAnthropicMessages, toAnthropicPayload } from "freebuff-context-guard";
-
-// Restore a saved working context, or start a new one.
-const guard = savedState
-  ? ContextGuard.fromJSON(savedState, { deferTrim: true })
-  : new ContextGuard({ maxTokens: 12000, maxItems: 80, strategy: "composite", goal: task });
+const guard = ContextGuard.forModel("gpt-4o", { goal: "Fix the failing auth test" });
 
 guard.addMessage({ role: "system", content: "You are a coding agent.", pinned: true });
-guard.addPlanStep({ content: "Read the failing test", status: "active", pinned: true });
+guard.addFileChunk({ path: "src/auth.ts", content: "export function parseToken() {}", symbol: "parseToken" });
+guard.addMessage({ role: "user", content: "The login test fails with 401." });
+guard.addToolResult({ tool: "shell", content: "1 failing test", isError: true });
 
-// Import the trace and pin the files the task names.
-for (const entry of fromAnthropicMessages(trace)) guard.add(entry);
-guard.pinMatching({ path: "src/auth.ts" });
-
-const report = guard.exportWithReport();
-await saveState(guard.serialize());
-
-const payload = toAnthropicPayload(report.items);
-const reply = await anthropic.messages.create({
-  ...payload,
-  model: "claude-sonnet-4-5",
-  max_tokens: 2048,
-});
+const messages = toOpenAIMessages(guard.export()); // send these
+const report = guard.exportWithReport();            // what was kept, dropped and why
+console.log(report.tokens.used, report.dropped.length);
 ```
 
----
+`export()` is a non-destructive view; `compact()` / `compactAsync()` remove the
+over-budget items from the buffer. Pin anything that must survive with
+`pinned: true` or `pin(id)`.
 
-## Token estimation
+## Recipe: fit a message array
 
-The built-in estimators count characters, split code from prose, and charge one
-token per non-ASCII character. They need no model and no dependency. Results
-are rounded up, so the estimate is conservative.
-
-| Profile | Prose chars/token | Code chars/token |
-| --- | --- | --- |
-| `gpt` | 4.5 | 3.6 |
-| `claude` | 4.2 | 3.4 |
-| `deepseek` | 4.3 | 3.45 |
-| `llama` | 4.0 | 3.2 |
-| `gemini` | 4.1 | 3.4 |
-| `mistral` | 4.3 | 3.5 |
-| `qwen` | 4.2 | 3.4 |
-| `generic` | 4.4 | 3.5 |
-
-A small fixed overhead is added per item kind for structural fields (role,
-path, tool name). An image costs a fixed price by detail level instead:
-`low` 85, `auto` 340, `high` 765 tokens, plus the caption and the link.
-Calibrated against `gpt-tokenizer` on the package source and a prose sample:
-
-| Profile | Mean absolute error | Direction |
-| --- | --- | --- |
-| `gpt` | 10.8% | all samples over-count, by 7.6% to 15.5% |
-| `generic` | 13.7% | over-counts |
-| `deepseek` | 15.5% | over-counts |
-| `claude` | 17.6% | over-counts |
-| `llama` | 24.5% | over-counts |
-
-Over-counting is intentional: a budget that is slightly too small is safer
-than a request that exceeds the model window. Run `npm run calibrate` after
-`npm install` to reproduce the numbers.
-
-For an exact count, inject a tokenizer:
+Already holding a provider message array? `fitMessages()` returns your own
+objects, untouched and in order, minus what does not fit.
 
 ```ts
-const guard = new ContextGuard({
-  maxTokens: 6000,
-  tokenizer: {
-    name: "tiktoken:o200k",
-    count: (text) => encode(text).length,
-  },
+import { fitMessages } from "freebuff-context-guard";
+
+const history = [
+  { role: "system", content: "You are a coding agent." },
+  { role: "user", content: "Run the tests." },
+  { role: "assistant", content: null, tool_calls: [{ id: "c1", type: "function", function: { name: "shell", arguments: "{}" } }] },
+  { role: "tool", tool_call_id: "c1", content: "2 failing" },
+  { role: "user", content: "Fix the first failure." },
+];
+
+const { messages, dropped, tokens, warnings } = fitMessages(history, {
+  model: "gpt-4o",       // window and output reserve from the preset
+  maxOutputTokens: 4000, // or set maxTokens / maxOutputTokens yourself
+  keepFirstUser: true,   // keep the original task
 });
 ```
 
-Token counts are recomputed on restore with the active estimator. They are not
-trusted from the saved file.
+- System messages and the last turn are always kept; `keepLast`, `pin` and
+  `priority` hooks protect more.
+- An assistant tool call and its results (OpenAI `tool_calls` + `tool`
+  messages, Anthropic `tool_use` + `tool_result`) are one unit: kept or dropped
+  together.
+- Anthropic: the top-level `system` prompt is counted, and the result never
+  starts with an assistant turn.
+- `fitMessagesAsync(history, { summarizer })` replaces what it drops with one
+  summary message that fits.
 
----
+## CLI
+
+The package installs `fcg`.
+
+```bash
+# Fit a message array (or a request body with "messages") to a model, JSON in and out
+cat messages.json | fcg fit --model gpt-4o --max-output 4000 > fitted.json
+
+# Trim a JSONL agent trace to 8k tokens and print the kept context
+cat trace.jsonl | fcg --strategy composite --budget 8k
+
+# Show what a trim would keep and drop, and why, without trimming
+fcg inspect --budget 2000 trace.jsonl
+
+fcg models                 # preset table
+fcg bench                  # add/export/fit timings on this machine
+fcg doctor                 # check Node.js, config and estimator
+fcg completion zsh > ~/.zfunc/_fcg
+```
+
+| Command | Does |
+| --- | --- |
+| `fcg [trim]` | Trim a transcript (JSON, JSONL or a device stream) to a budget. |
+| `fcg fit` | Trim an OpenAI/Anthropic message array; `--report`, `--keep-last`, `--keep-first-user`. |
+| `fcg inspect` | Dry-run plan: keep/drop per item, reasons, by kind and by section. |
+| `fcg models` | List model presets and budget shorthands. |
+| `fcg bench` | Dependency-free timings. |
+| `fcg completion <bash\|zsh\|fish>` | Print a completion script. |
+| `fcg doctor` | Environment checks. |
+
+Common flags: `--budget` / `--tokens` (`8000`, `128k`, `1m` or a preset name),
+`--model <id|family>`, `--max-output <n>`, `--strategy <name>`, `--pin <path>`,
+`--dedupe`, `--kind-budget kind=n`, `--protect-system`, `--json`, `--strict`.
+Flags also read from `.fcgrc`, `.fcgrc.json` or `fcg.config.json`.
+Exit codes: `0` ok, `1` runtime error, `2` usage or input error, `3` `--strict`
+overflow. `fcg help <command>` has the full list; `examples/cli.md` has more.
+
+## Model presets
+
+`model` on `ContextGuard.forModel()`, `fitMessages()` and `--model` accepts a
+preset id (longest-prefix match, so `gpt-4o-2024-08-06` resolves to `gpt-4o`):
+
+| Family | Presets |
+| --- | --- |
+| OpenAI | `gpt-4o`, `gpt-4o-mini`, `gpt-4.1`(`-mini`, `-nano`), `gpt-5`(`-mini`, `-nano`), `o3`, `o3-mini`, `o4-mini` |
+| Anthropic | `claude-opus-4`, `claude-sonnet-4`, `claude-haiku-4`, `claude-3-7-sonnet`, `claude-3-5-sonnet`, `claude-3-5-haiku` |
+| Google | `gemini-2.5-pro`, `gemini-2.5-flash`, `gemini-2.0-flash`, `gemini-1.5-pro` |
+| Others | `deepseek-chat`, `deepseek-reasoner`, `llama-3.1`, `llama-3.3`, `mistral-large`, `codestral`, `qwen2.5-coder` |
+
+A preset sets the context window, reserves its output limit (`maxOutputTokens`)
+and picks the token family. The table is static; check `fcg models` or
+`MODEL_PRESETS`, and pass `maxTokens` / `maxOutputTokens` to override.
+`parseTokenCount("128k")` and `BUDGET_PRESETS` cover the shorthands.
+
+The input budget is always `maxTokens - maxOutputTokens`. A reserve at or above
+the window is rejected with `InvalidBudgetError`.
+
+## Sections, streaming and stores
+
+**Sections** group items under a name with their own sub-budget:
+
+```ts
+import { ContextGuard } from "freebuff-context-guard";
+
+const guard = new ContextGuard({ maxTokens: 8000, sectionBudgets: { scratch: 1500 } });
+guard.addMessage({ role: "assistant", content: "Trying approach A…", section: "scratch" });
+guard.section("scratch");          // items in the section
+guard.setSectionBudget("scratch", 500);
+guard.clearSection("scratch");
+```
+
+Items over a section budget leave with the reason `section-budget`.
+`stats().bySection` reports items and tokens per section.
+
+**Streaming** grows one protected item chunk by chunk (strings, or UTF-8 bytes
+decoded across chunk boundaries):
+
+```ts
+const stream = guard.stream({ kind: "message", role: "assistant", content: "" });
+stream.append("Running ");
+stream.append("the tests…");
+stream.end(); // or stream.abort(), or await stream.consume(asyncIterable)
+```
+
+**Stores** persist a guard under a key. `MemoryStore` ships in the main entry,
+`JsonFileStore` (atomic writes) in `freebuff-context-guard/node`; any object
+with `load`/`save`/`delete`/`keys` works.
+
+```ts
+import { saveGuard, loadGuard } from "freebuff-context-guard";
+import { JsonFileStore } from "freebuff-context-guard/node";
+
+const store = new JsonFileStore(".context");
+await saveGuard(guard, store, "session-42");
+const restored = await loadGuard(store, "session-42"); // undefined when missing
+```
+
+## Strategies
+
+Pick by name (`strategy: "relevance"`, `setStrategy()`), pass an instance, or
+register your own on `guard.strategies`.
+
+| Strategy | Keeps | Use it when |
+| --- | --- | --- |
+| `recency-role` (default) | Recent turns, weighted by role | General chat and agent loops |
+| `importance` | Items matching your `paths`, `symbols`, `terms` | You know which files matter |
+| `semantic` | Items similar to `goal` (lexical or your embedder) | The task is stated up front |
+| `relevance` | Blend of similarity to `goal` and recency; pluggable sync `similarity` | You have cached embeddings or BM25 |
+| `composite` | Weighted mean of recency-role, importance, semantic, priority, TTL | A balanced default for coding agents |
+| `priority` | Higher `priority` | Blending with `createWeightedStrategy()` |
+| `ttl` | More lifetime left | Blending with `createWeightedStrategy()` |
+
+Eviction order is deterministic: priority, then score, then age, then id.
+Pinned and protected items are never evicted.
+
+**Summarize instead of dropping:** pass `summarizer` (with `fallbackSummarizer`
+and `summarizerTimeoutMs`) and call `compactAsync()`. `createExtractiveSummarizer()`
+needs no model; `createRollingSummarizer()` keeps one summary that grows by levels.
+A summary must be smaller than what it replaces.
 
 ## API overview
 
-| Module | Main exports |
+| Area | Exports |
 | --- | --- |
-| `ContextGuard` | `add`, `addMessage`, `addFileChunk`, `replaceFileChunk`, `addToolResult`, `addImage`, `addPlanStep`, `appendText`, `export`, `exportWithReport`, `exportAsync`, `exportWithReportAsync`, `compact`, `compactAsync`, `explainBudget`, `pin`, `unpin`, `pinMatching`, `setPriority`, `setStrategy`, `setGoal`, `setImportance`, `setBudget`, `setTokenizer`, `stats`, `droppedItems`, `recall`, `clearOffload`, `serialize`, `toJSON`, `ContextGuard.fromJSON`, `ContextGuard.fromState` |
-| `format` | `formatPromptText`, `toChatMessages`, `toOpenAIMessages`, `toOpenAIVisionMessages`, `toAnthropicPayload`, `toGeminiPayload`, `toMistralMessages`, `fromOpenAIMessages`, `fromAnthropicMessages`, `fromGeminiContents`, `fromMistralMessages` |
-| `device` | `deviceEventsToInputs`, `parseDeviceStream` |
-| `ingest` | `parseTranscript`, `parseTranscriptDetailed`, `normalizeEntry`, `detectFormat`, `ingestEntries` |
-| `config` | `parseConfig`, `stripJsonComments`, `CONFIG_FILE_NAMES` |
-| `tokens` | `createHeuristicEstimator`, `heuristicCount`, `estimateItemTokens`, `truncateContent`, `TRUNCATION_MARKER`, `IMAGE_TOKEN_COST`, `calibrate`, `MODEL_PROFILES`, `MODEL_FAMILIES` |
-| `scoring` | `createRecencyRoleStrategy`, `createImportanceStrategy`, `createSemanticStrategy`, `createCompositeStrategy`, `StrategyRegistry` |
-| `serialization` | `deserialize`, `STATE_VERSION`, `migrateState`, `parseState` |
-| `errors` | `ContextGuardError` and typed subclasses |
+| Buffer | `ContextGuard` (`add*`, `export`, `exportWithReport`, `compact`, `compactAsync`, `explain`, `explainBudget`, `stats`, `stream`, `snapshot`/`restore`, `on`/`off`), `ContextGuard.forModel`, `planTrim` |
+| Messages | `fitMessages`, `fitMessagesAsync` |
+| Models and tokens | `MODEL_PRESETS`, `resolveModelPreset`, `parseTokenCount`, `createHeuristicEstimator`, `createTokenizerEstimator`, `lexicalCount` |
+| Scoring | `create*Strategy`, `createWeightedStrategy`, `lexicalSimilarity`, `StrategyRegistry` |
+| Summaries | `createExtractiveSummarizer`, `createRollingSummarizer` |
+| State | `guard.serialize()`, `deserialize`, `parseState`, `saveGuard`/`loadGuard`, `MemoryStore`, `JsonFileStore` (`/node`) |
+| Adapters | `toOpenAIMessages`, `toAnthropicPayload`, `toGeminiPayload`, `toMistralMessages`, `from*` readers, `parseTranscript` |
+| CLI | `run`, `parseArgs`, `EXIT_CODES` from `freebuff-context-guard/cli` |
 
-Every exported symbol has TSDoc. Errors have a stable `code`
-(`ERR_INVALID_BUDGET`, `ERR_UNKNOWN_STRATEGY`, `ERR_STATE_PARSE`,
-`ERR_CLI_CONFIG`, and so on), so callers can branch on the type or the code.
-
-### State
-
-`serialize(pretty?)` writes a versioned JSON object with items, pins,
-priorities, budget, strategy, goal, importance and pending evictions. Unknown
-future fields are kept under `extensions`. Version `0` flat `{ messages: [...] }`
-state is migrated automatically. Function options (summarizer, embedder, custom
-id factory) are not persisted; pass them to `fromJSON` again if you still need
-them. Image items are saved with their link, caption and detail hint.
-
----
-
-## Compatibility
-
-0.4.0 is additive over 0.3.0:
-
-- New item kind `image`, with `addImage()` and `IMAGE_TOKEN_COST`.
-- New model profiles: `gemini`, `mistral` and `qwen`.
-- New adapters: `toGeminiPayload`, `fromGeminiContents`, `toMistralMessages`,
-  `fromMistralMessages` and `toOpenAIVisionMessages`.
-- New `device` module for device streams, and `--format device` in the CLI.
-- New CLI flags `--max-item-tokens`, `--offload` and `--replace-files`, with the
-  same keys in a config file.
-- `ItemKind` gained `"image"`. Code that switches over every kind must add a
-  case; nothing else changed shape.
-- No runtime dependency was added.
-
-0.3.0 is additive over 0.2.0:
-
-- `maxItemTokens` and `offload` are optional and off by default.
-- `replaceFileChunk()`, `droppedItems()`, `recall()` and `clearOffload()` are
-  new methods. No existing method changed its signature.
-- A summarized `compactAsync()` trims after it inserts the summary. This fixes
-  an over-budget report; it is not an API change.
-- `maxItemTokens` is saved in state. Offloaded items are not.
-- No runtime dependency was added.
-
-0.2.0 was additive over 0.1.0:
-
-- `priority` is optional and defaults to `0`; eviction order without priorities
-  is unchanged.
-- `pin()`, `pinMatching()` and `exportWithReport()` gained optional parameters.
-- `ExportReport` gained the required `droppedByReason` field. Code that builds a
-  report by hand must add it.
-- Old state files load without migration steps.
-- No CLI flag was removed or renamed.
-- No runtime dependency was added.
-
-See [CHANGELOG.md](CHANGELOG.md) for the full list.
-
----
+Every export has TSDoc. Generate the HTML reference with `npm run docs`
+(output in `docs/api/`). Runnable scripts are in [`examples/`](examples/), and
+[CHANGELOG.md](CHANGELOG.md) lists every change and compatibility note.
 
 ## Development
 
 ```bash
-npm install         # supported install for a clone or a contribution
-npm run typecheck   # tsc --noEmit
-npm test            # build, then vitest
-npm run verify      # typecheck, build, tests
-npm run calibrate   # compare heuristics with gpt-tokenizer
-npm run bench       # synthetic strategy comparison
-npm run example     # run the agent loop example
+npm install
+npm run verify       # lint, typecheck, build, tests, check:dist
+npm run check:types  # are-the-types-wrong on the packed tarball
+npm run smoke        # install the tarball in a temp project and use it
+npm run bench:perf   # tinybench timings (bench/RESULTS.md)
 ```
 
-`npm install` is the supported install for a clone or a contribution. No
-lockfile is committed, so use `npm install`, not `npm ci`. CI runs `npm install`
-and `npm run verify` on every push to `main` and on every pull request
-(`.github/workflows/ci.yml`, Node 20). A pull request branch must be up to date
-with `main` before it can merge, so CI always tests the latest `main`.
-
-118 tests. Node.js 20 or newer. Keep the package free of runtime dependencies.
-
-See [CONTRIBUTING.md](CONTRIBUTING.md) for the rules.
-
-## License
-
-MIT. Copyright (c) 2026 Alteric Turner. See [LICENSE](LICENSE).
+See [CONTRIBUTING.md](CONTRIBUTING.md). MIT licensed, Copyright (c) 2026
+Alteric Turner.

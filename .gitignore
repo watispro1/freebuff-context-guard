@@ -7,3 +7,7 @@ npm-debug.log*
 .env
 .env.*
 *.local
+# No lockfile is committed; see CONTRIBUTING.md.
+package-lock.json
+# Generated API docs (npm run docs); not committed yet.
+docs/api/
