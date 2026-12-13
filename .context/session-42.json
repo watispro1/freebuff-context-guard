@@ -1,1 +1,0 @@
-{"version":1,"createdAt":"2026-12-13T15:23:24.455Z","options":{"maxTokens":8000,"maxItems":null,"strategy":"recency-role","model":"generic","goal":"","importance":{},"weights":{"recencyRole":0.45,"importance":0.3,"semantic":0.25,"priority":0,"ttl":0},"strategyOptions":{}},"clock":0,"items":[],"pending":[],"summaries":[]}
