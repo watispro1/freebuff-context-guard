@@ -3,7 +3,8 @@
  *
  * - every file named by `main`, `module`, `types`, `bin` and `exports` exists;
  * - the ESM and CJS entry points load and expose the same API;
- * - the CLI has a shebang, is executable and reports the package version.
+ * - the CLI has a shebang, is executable and reports the package version;
+ * - the CLI loads the library from the main entry instead of bundling a copy.
  *
  * Usage: npm run build && node scripts/check-dist.mjs
  */
@@ -56,6 +57,16 @@ try {
 }
 const version = execFileSync(process.execPath, [fileURLToPath(bin), "--version"], { cwd: root, encoding: "utf8" }).trim();
 if (version !== pkg.version) problems.push(`CLI reports ${version}, package.json says ${pkg.version}`);
+
+// The CLI imports the library from the main entry (see tsup.config.ts), so
+// it must not carry a second copy of it.
+for (const [file, entry] of [["dist/cli.js", "./index.js"], ["dist/cli.cjs", "./index.cjs"]]) {
+  const source = readFileSync(new URL(`../${file}`, import.meta.url), "utf8");
+  if (!source.includes(`'${entry}'`) && !source.includes(`"${entry}"`)) problems.push(`${file} does not import ${entry}`);
+  if (/\bContextGuard = class\b|class ContextGuard\b/.test(source)) problems.push(`${file} bundles its own copy of the library`);
+}
+const cjsVersion = execFileSync(process.execPath, [fileURLToPath(new URL("../dist/cli.cjs", import.meta.url)), "--version"], { cwd: root, encoding: "utf8" }).trim();
+if (cjsVersion !== pkg.version) problems.push(`CJS CLI reports ${cjsVersion}, package.json says ${pkg.version}`);
 
 if (problems.length > 0) {
   console.error(`check-dist: ${problems.length} problem(s)\n- ${problems.join("\n- ")}`);

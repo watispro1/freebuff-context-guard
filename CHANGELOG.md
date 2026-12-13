@@ -194,6 +194,11 @@ tight budget, and **Upgrading from 0.1.0** if you use the version on npm.
 - The trim planner, summarizer helpers, duplicate helpers, explanations and
   the event emitter moved to their own modules (`trim`, `summarize`,
   `dedupe`, `explain`, `events`); `buffer.ts` uses them.
+- The CLI (`dist/cli.js`, `dist/cli.cjs`) imports the library from the
+  package's main entry instead of bundling its own copy: each CLI file went
+  from ~209 kB to ~44 kB, and the packed tarball from 276.3 kB to 198.1 kB
+  (1.1 MB to 768 kB unpacked). `check:dist` fails if the CLI bundles the
+  library again. CLI behaviour and exit codes are unchanged.
 - Every public export has TSDoc; TypeDoc runs with no validation warnings.
 - CI runs lint, typecheck, build, tests, `check:dist` and `npm pack --dry-run`
   on Node 20, 22 and 24, plus a coverage job and a package job
