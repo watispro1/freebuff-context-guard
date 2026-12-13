@@ -24,6 +24,13 @@ export interface TrimInput {
   readonly now: number;
   /** Score explanation for one item. Called lazily, at most once per item. */
   readonly explain: (item: ContextItem) => ScoreExplanation;
+  /**
+   * Optional fast score used only for ranking. When given, `explain` is
+   * called just for the items that are dropped, so ranking a large buffer
+   * allocates no explanation per item. It must agree with
+   * `explain(item).total`.
+   */
+  readonly score?: (item: ContextItem) => number;
   /** Operation recorded on each eviction. */
   readonly origin: EvictionRecord["origin"];
   /**
@@ -43,6 +50,8 @@ export interface TrimPlan {
   readonly dropped: readonly EvictionRecord[];
 }
 
+const NO_PARTS: Readonly<Record<string, number>> = Object.freeze({});
+
 interface Ranked {
   readonly item: ContextItem;
   readonly explanation: ScoreExplanation;
@@ -60,6 +69,85 @@ export function compareWorstFirst(a: Ranked, b: Ranked): number {
   if (a.item.seq !== b.item.seq) return a.item.seq - b.item.seq;
   if (a.item.id === b.item.id) return 0;
   return a.item.id < b.item.id ? -1 : 1;
+}
+
+/**
+ * Lazily yield entries worst first. Heapify is O(n) and each pull is
+ * O(log n), so taking k victims out of n items costs O(n + k log n) instead
+ * of the O(n log n) of a full sort. Same order as sorting with
+ * {@link compareWorstFirst}.
+ */
+function* worstFirst(entries: Ranked[]): Generator<Ranked> {
+  const heap = entries;
+  const n0 = heap.length;
+  const siftDown = (start: number, size: number): void => {
+    let i = start;
+    for (;;) {
+      const left = 2 * i + 1;
+      if (left >= size) return;
+      const right = left + 1;
+      let smallest = left;
+      if (right < size && compareWorstFirst(heap[right]!, heap[left]!) < 0) smallest = right;
+      if (compareWorstFirst(heap[smallest]!, heap[i]!) >= 0) return;
+      const tmp = heap[i]!;
+      heap[i] = heap[smallest]!;
+      heap[smallest] = tmp;
+      i = smallest;
+    }
+  };
+  for (let i = (n0 >> 1) - 1; i >= 0; i -= 1) siftDown(i, n0);
+  for (let size = n0; size > 0; size -= 1) {
+    const top = heap[0]!;
+    heap[0] = heap[size - 1]!;
+    siftDown(0, size - 1);
+    yield top;
+  }
+}
+
+/**
+ * Read-only set of kept ids, built lazily: planning on the add path never
+ * reads it, so it costs nothing there; the first read materializes it once.
+ */
+class KeptIds implements ReadonlySet<string> {
+  #items: readonly ContextItem[];
+  #removed: ReadonlySet<ContextItem>;
+  #set: Set<string> | undefined;
+
+  constructor(items: readonly ContextItem[], removed: ReadonlySet<ContextItem>) {
+    this.#items = items;
+    this.#removed = removed;
+  }
+
+  #materialize(): Set<string> {
+    if (!this.#set) {
+      const set = new Set<string>();
+      for (const item of this.#items) if (!this.#removed.has(item)) set.add(item.id);
+      this.#set = set;
+    }
+    return this.#set;
+  }
+
+  get size(): number {
+    return this.#materialize().size;
+  }
+  has(id: string): boolean {
+    return this.#materialize().has(id);
+  }
+  forEach(callback: (value: string, key: string, set: ReadonlySet<string>) => void, thisArg?: unknown): void {
+    for (const id of this.#materialize()) callback.call(thisArg, id, id, this);
+  }
+  entries(): SetIterator<[string, string]> {
+    return this.#materialize().entries();
+  }
+  keys(): SetIterator<string> {
+    return this.#materialize().keys();
+  }
+  values(): SetIterator<string> {
+    return this.#materialize().values();
+  }
+  [Symbol.iterator](): SetIterator<string> {
+    return this.#materialize()[Symbol.iterator]();
+  }
 }
 
 /**
@@ -84,30 +172,49 @@ export function planTrim(input: TrimInput): TrimPlan {
   );
   const hasExpiry = items.some((item) => item.expiresAt !== undefined);
   if (!hasExpiry && kindBudgets.length === 0 && input.totalTokens <= maxTokens && items.length <= maxItems) {
-    return { keptIds: new Set(items.map((item) => item.id)), droppedItems: [], dropped: [] };
+    return { keptIds: new KeptIds(items, new Set()), droppedItems: [], dropped: [] };
   }
 
-  const explanations = new Map<string, ScoreExplanation>();
+  // Explanations are memoized by item identity; every item is scored at
+  // most once per plan.
+  const explanations = new Map<ContextItem, ScoreExplanation>();
   const explain = (item: ContextItem): ScoreExplanation => {
-    let explanation = explanations.get(item.id);
+    let explanation = explanations.get(item);
     if (!explanation) {
       explanation = input.explain(item);
-      explanations.set(item.id, explanation);
+      explanations.set(item, explanation);
     }
     return explanation;
   };
 
-  const kept = new Set(items.map((item) => item.id));
+  // Track the (usually few) dropped items rather than every kept id.
+  const removed = new Set<ContextItem>();
+  const kept = {
+    has: (item: ContextItem): boolean => !removed.has(item),
+    delete: (item: ContextItem): void => void removed.add(item),
+    add: (item: ContextItem): void => void removed.delete(item),
+  };
   const droppedItems: ContextItem[] = [];
   const dropped: EvictionRecord[] = [];
   let usedTokens = input.totalTokens;
   let usedCount = items.length;
+  // Per-kind totals, only for kinds with a sub-budget, kept current by drop()
+  // and backfill so no pass rescans the items.
+  const kindUsed = new Map<ItemKind, number>();
+  for (const [kind] of kindBudgets) kindUsed.set(kind, 0);
+  if (kindUsed.size > 0) {
+    for (const item of items) {
+      const used = kindUsed.get(item.kind);
+      if (used !== undefined) kindUsed.set(item.kind, used + item.tokens);
+    }
+  }
 
   const drop = (item: ContextItem, reason: EvictionReason, detail?: string): void => {
     const explanation = explain(item);
-    kept.delete(item.id);
+    kept.delete(item);
     usedTokens -= item.tokens;
     usedCount -= 1;
+    if (kindUsed.has(item.kind)) kindUsed.set(item.kind, kindUsed.get(item.kind)! - item.tokens);
     droppedItems.push(item);
     dropped.push({
       id: item.id,
@@ -121,11 +228,20 @@ export function planTrim(input: TrimInput): TrimPlan {
       ...(detail !== undefined ? { detail } : {}),
     });
   };
-  const keptCandidates = (filter?: (item: ContextItem) => boolean): Ranked[] =>
-    items
-      .filter((item) => kept.has(item.id) && !isProtected(item) && (!filter || filter(item)))
-      .map((item) => ({ item, explanation: explain(item) }))
-      .sort(compareWorstFirst);
+  const scoreOf = input.score;
+  const keptCandidates = (filter?: (item: ContextItem) => boolean): Generator<Ranked> => {
+    const entries: Ranked[] = [];
+    for (const item of items) {
+      if (kept.has(item) && !isProtected(item) && (!filter || filter(item))) {
+        const known = explanations.get(item);
+        entries.push({
+          item,
+          explanation: known ?? (scoreOf ? { total: scoreOf(item), parts: NO_PARTS } : explain(item)),
+        });
+      }
+    }
+    return worstFirst(entries);
+  };
 
   // 1. Expired.
   if (hasExpiry) {
@@ -136,15 +252,12 @@ export function planTrim(input: TrimInput): TrimPlan {
     }
   }
 
-  // 2. Kind sub-budgets.
-  const kindTokens = (kind: ItemKind): number =>
-    items.reduce((sum, item) => (item.kind === kind && kept.has(item.id) ? sum + item.tokens : sum), 0);
+  // 2. Kind sub-budgets. Per-kind totals are tracked incrementally so the
+  // backfill pass never rescans the items.
   for (const [kind, budget] of kindBudgets) {
-    let used = kindTokens(kind);
-    if (used <= budget) continue;
+    if ((kindUsed.get(kind) ?? 0) <= budget) continue;
     for (const entry of keptCandidates((item) => item.kind === kind)) {
-      if (used <= budget) break;
-      used -= entry.item.tokens;
+      if ((kindUsed.get(kind) ?? 0) <= budget) break;
       drop(entry.item, "kind-budget", `${kind} items use more than their ${budget}-token sub-budget`);
     }
   }
@@ -152,12 +265,12 @@ export function planTrim(input: TrimInput): TrimPlan {
   // 3. Items that can never fit.
   if (usedTokens > maxTokens) {
     const protectedTokens = items.reduce(
-      (sum, item) => (kept.has(item.id) && isProtected(item) ? sum + item.tokens : sum),
+      (sum, item) => (kept.has(item) && isProtected(item) ? sum + item.tokens : sum),
       0,
     );
     const room = Math.max(0, maxTokens - protectedTokens);
     for (const item of items) {
-      if (kept.has(item.id) && !isProtected(item) && item.tokens > room) {
+      if (kept.has(item) && !isProtected(item) && item.tokens > room) {
         drop(item, "token-budget", `needs ${item.tokens} tokens; only ${room} fit beside protected items`);
       }
     }
@@ -176,18 +289,30 @@ export function planTrim(input: TrimInput): TrimPlan {
   // 5. Backfill, best first.
   if (input.backfill !== false && globalDrops.length > 1) {
     const budgetFor = new Map(kindBudgets);
-    for (const item of [...globalDrops].reverse()) {
-      if (usedTokens + item.tokens > maxTokens || usedCount + 1 > maxItems) continue;
+    const restored = new Set<string>();
+    let smallest = Number.POSITIVE_INFINITY;
+    for (const item of globalDrops) if (item.tokens < smallest) smallest = item.tokens;
+    for (let i = globalDrops.length - 1; i >= 0; i -= 1) {
+      // Stop as soon as not even the smallest dropped item could come back.
+      if (usedTokens + smallest > maxTokens || usedCount >= maxItems) break;
+      const item = globalDrops[i]!;
+      if (usedTokens + item.tokens > maxTokens) continue;
       const kindBudget = budgetFor.get(item.kind);
-      if (kindBudget !== undefined && kindTokens(item.kind) + item.tokens > kindBudget) continue;
-      const index = droppedItems.indexOf(item);
-      droppedItems.splice(index, 1);
-      dropped.splice(index, 1);
-      kept.add(item.id);
+      if (kindBudget !== undefined && (kindUsed.get(item.kind) ?? 0) + item.tokens > kindBudget) continue;
+      restored.add(item.id);
+      kept.add(item);
       usedTokens += item.tokens;
       usedCount += 1;
+      if (kindUsed.has(item.kind)) kindUsed.set(item.kind, kindUsed.get(item.kind)! + item.tokens);
+    }
+    if (restored.size > 0) {
+      return {
+        keptIds: new KeptIds(items, removed),
+        droppedItems: droppedItems.filter((item) => !restored.has(item.id)),
+        dropped: dropped.filter((record) => !restored.has(record.id)),
+      };
     }
   }
 
-  return { keptIds: kept, droppedItems, dropped };
+  return { keptIds: new KeptIds(items, removed), droppedItems, dropped };
 }

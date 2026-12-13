@@ -113,10 +113,17 @@ export function createCompositeStrategy(options: CompositeOptions = {}): Scoring
     return { total: clamp01(total), parts: partScores, notes };
   }
 
+  // Hot path: the score alone, with no part record and no note strings.
+  function total(item: ContextItem, ctx: ScoreContext): number {
+    let sum = 0;
+    for (const part of parts) sum += part.weight * clamp01(part.strategy.score(item, ctx));
+    return clamp01(sum);
+  }
+
   return {
     name: "composite",
     score(item, ctx) {
-      return evaluate(item, ctx).total;
+      return total(item, ctx);
     },
     explain(item, ctx): ScoreExplanation {
       const result = evaluate(item, ctx);

@@ -203,6 +203,8 @@ export class ContextGuard {
   readonly #summarizerTimeoutMs: number | undefined;
   readonly #historyLimit: number;
   readonly #emitter: GuardEmitter;
+  /** Built-in strategy instances, whose `score()` always equals `explain().total`. */
+  #builtIns: WeakSet<ScoringStrategy> = new WeakSet();
   readonly #shingleCache = new WeakMap<ContextItem, Set<string>>();
   #history: EvictionRecord[] = [];
   #lifetime: Record<EvictionReason, number> = emptyReasonCounts();
@@ -210,7 +212,14 @@ export class ContextGuard {
 
   #items: ContextItem[] = [];
   #tokenTotal = 0;
-  #offload: ContextItem[] = [];
+  /**
+   * Lazy id index and expiring-item count over `#items`. `null` means stale:
+   * bulk rewrites of `#items` drop it and the next lookup rebuilds it in one
+   * pass, while pushes and removals keep it current in O(1).
+   */
+  #index: { byId: Map<string, ContextItem>; expiring: number } | null = null;
+  /** Offloaded items by id, oldest first (a Map keeps insertion order). */
+  #offload = new Map<string, ContextItem>();
   #pending: EvictionRecord[] = [];
   #summaries: SummaryRecord[] = [];
   #extensions: Record<string, unknown> = {};
@@ -299,6 +308,7 @@ export class ContextGuard {
         ? this.#strategyOptions.semanticDimensions
         : undefined,
     });
+    this.#builtIns = new WeakSet(builtIns);
     this.strategies = new StrategyRegistry([...builtIns, ...(options.strategies ?? [])]);
     this.#strategy = this.strategies.resolve(options.strategy ?? DEFAULT_STRATEGY_NAME);
   }
@@ -339,19 +349,19 @@ export class ContextGuard {
     // hand-edited or merged state file can repeat one, so later copies get a
     // suffix instead of silently shadowing the first.
     const seen = new Set<string>();
-    this.#items = state.items.map((item) => {
+    const restored = state.items.map((item) => {
       let id = item.id;
       for (let n = 2; seen.has(id); n += 1) id = `${item.id}~${n}`;
       seen.add(id);
       const tokens = estimateItemTokens(this.#estimator, item);
       return { ...item, id, tokens } as ContextItem;
     });
+    this.#setItems(restored);
     this.#clock = this.#items.reduce((max, item) => Math.max(max, item.seq), state.clock);
     this.#pending = state.pending.map((record) => ({ ...record, parts: { ...record.parts } }));
     this.#summaries = [...state.summaries];
     this.#extensions = state.extensions ? { ...state.extensions } : {};
-    this.#tokenTotal = this.#items.reduce((sum, item) => sum + item.tokens, 0);
-    this.#offload = [];
+    this.#offload = new Map();
     this.#history = [];
   }
 
@@ -430,7 +440,7 @@ export class ContextGuard {
       byKind,
       evictions: { ...this.#lifetime },
       summaries: this.#summaries.length,
-      offloaded: this.#offload.length,
+      offloaded: this.#offload.size,
       expiring,
       estimator: this.#estimator.name,
     };
@@ -471,9 +481,52 @@ export class ContextGuard {
     return item.pinned || (this.#protectSystem && item.kind === "message" && item.role === "system");
   }
 
-  /** Get one item by id. */
+  #ensureIndex(): { byId: Map<string, ContextItem>; expiring: number } {
+    if (this.#index) return this.#index;
+    const byId = new Map<string, ContextItem>();
+    let expiring = 0;
+    for (const item of this.#items) {
+      byId.set(item.id, item);
+      if (item.expiresAt !== undefined) expiring += 1;
+    }
+    this.#index = { byId, expiring };
+    return this.#index;
+  }
+
+  /** Replace the held items wholesale and recompute the token total. */
+  #setItems(items: ContextItem[]): void {
+    this.#items = items;
+    this.#index = null;
+    let total = 0;
+    for (const item of items) total += item.tokens;
+    this.#tokenTotal = total;
+  }
+
+  /** Append one item, keeping the total and the index current. */
+  #pushItem(item: ContextItem): void {
+    this.#items.push(item);
+    this.#tokenTotal += item.tokens;
+    if (this.#index) {
+      this.#index.byId.set(item.id, item);
+      if (item.expiresAt !== undefined) this.#index.expiring += 1;
+    }
+  }
+
+  /** Swap a held item for an updated copy (same id), keeping the total current. */
+  #replaceItem(previous: ContextItem, next: ContextItem): void {
+    const index = this.#items.indexOf(previous);
+    if (index === -1) return;
+    this.#items[index] = next;
+    this.#tokenTotal += next.tokens - previous.tokens;
+    if (this.#index) {
+      this.#index.byId.set(next.id, next);
+      this.#index.expiring += (next.expiresAt !== undefined ? 1 : 0) - (previous.expiresAt !== undefined ? 1 : 0);
+    }
+  }
+
+  /** Get one item by id. O(1). */
   get(id: string): ContextItem | undefined {
-    return this.#items.find((item) => item.id === id);
+    return this.#ensureIndex().byId.get(id);
   }
 
   /**
@@ -673,7 +726,7 @@ export class ContextGuard {
     if (id !== undefined && (typeof id !== "string" || id.trim().length === 0)) {
       throw new InvalidItemError("Item id must be a non-empty string when provided.");
     }
-    if (id !== undefined && this.#items.some((item) => item.id === id)) {
+    if (id !== undefined && this.#ensureIndex().byId.has(id)) {
       throw new InvalidItemError(`Duplicate item id "${id}".`);
     }
     if (priority !== undefined) assertPriority(priority);
@@ -694,8 +747,7 @@ export class ContextGuard {
   #insertWithTokens(item: ContextItem): ContextItem {
     let withTokens = { ...item, tokens: estimateItemTokens(this.#estimator, item) } as ContextItem;
     if (this.#dedupe !== false) withTokens = this.#mergeDuplicates(withTokens, "add");
-    this.#items.push(withTokens);
-    this.#tokenTotal += withTokens.tokens;
+    this.#pushItem(withTokens);
     this.#emitter.emit("add", withTokens);
     if (!this.#summarizer) this.#pruneOnAdd();
     return withTokens;
@@ -748,9 +800,8 @@ export class ContextGuard {
       count += 1 + (typeof victim.item.meta.duplicates === "number" ? victim.item.meta.duplicates : 0);
     }
     const ids = new Set(victims.map((victim) => victim.item.id));
-    this.#items = this.#items.filter((item) => !ids.has(item.id));
+    this.#setItems(this.#items.filter((item) => !ids.has(item.id)));
     for (const victim of victims) {
-      this.#tokenTotal -= victim.item.tokens;
       this.#pushOffload(victim.item);
       this.#record({
         id: victim.item.id,
@@ -783,10 +834,7 @@ export class ContextGuard {
       const current = this.get(item.id);
       if (!current) continue;
       const merged = this.#mergeDuplicates(current, "manual", resolved);
-      if (merged !== current) {
-        const index = this.#items.findIndex((candidate) => candidate.id === current.id);
-        if (index !== -1) this.#items[index] = merged;
-      }
+      if (merged !== current) this.#replaceItem(current, merged);
     }
     return before - this.#items.length;
   }
@@ -870,8 +918,7 @@ export class ContextGuard {
       : this.#limitContent(content, item.meta);
     const updated = { ...item, content: limited.content, meta: limited.meta ?? item.meta } as ContextItem;
     const tokens = estimateItemTokens(this.#estimator, updated);
-    this.#items[this.#items.indexOf(item)] = { ...updated, tokens } as ContextItem;
-    this.#tokenTotal += tokens - item.tokens;
+    this.#replaceItem(item, { ...updated, tokens } as ContextItem);
     if (!this.#summarizer) this.#pruneOnAdd();
     return this.get(id);
   }
@@ -886,6 +933,9 @@ export class ContextGuard {
     const item = this.get(id);
     if (!item) return false;
     item.pinned = false;
+    // The item is evictable again: trim now so the buffer is never left over
+    // budget until the next add.
+    if (!this.#summarizer) this.#pruneOnAdd();
     return true;
   }
 
@@ -946,6 +996,10 @@ export class ContextGuard {
     const [item] = this.#items.splice(index, 1);
     if (item) {
       this.#tokenTotal -= item.tokens;
+      if (this.#index) {
+        this.#index.byId.delete(item.id);
+        if (item.expiresAt !== undefined) this.#index.expiring -= 1;
+      }
       this.#pushOffload(item);
       this.#record({
         id: item.id,
@@ -978,9 +1032,8 @@ export class ContextGuard {
 
   /** Drop all items and reports. Keeps configuration and the strategy registry. */
   clear(): void {
-    this.#items = [];
-    this.#tokenTotal = 0;
-    this.#offload = [];
+    this.#setItems([]);
+    this.#offload = new Map();
     this.#pending = [];
     this.#summaries = [];
     this.#extensions = {};
@@ -1020,7 +1073,7 @@ export class ContextGuard {
    * Only filled when the `offload` option is greater than `0`.
    */
   droppedItems(): readonly ContextItem[] {
-    return [...this.#offload];
+    return [...this.#offload.values()];
   }
 
   /**
@@ -1033,33 +1086,35 @@ export class ContextGuard {
    */
   recall(id: string): ContextItem | undefined {
     if (this.get(id)) return undefined;
-    const index = this.#offload.findIndex((item) => item.id === id);
-    if (index === -1) return undefined;
-    const [stored] = this.#offload.splice(index, 1);
+    const stored = this.#offload.get(id);
     if (!stored) return undefined;
+    this.#offload.delete(id);
     const seq = this.#now();
     if (!Number.isFinite(seq)) throw new InvalidItemError("Clock returned a non-finite sequence number.");
     this.#clock = Math.max(this.#clock, seq);
     const restored = { ...stored, seq, pinned: false, meta: { ...stored.meta, recalled: true } } as ContextItem;
     // The tokenizer may have changed since the drop; never trust a stale count.
     const item = { ...restored, tokens: estimateItemTokens(this.#estimator, restored) } as ContextItem;
-    this.#items.push(item);
+    this.#pushItem(item);
     this.#emitter.emit("add", item);
-    this.#tokenTotal += item.tokens;
     if (!this.#summarizer) this.#pruneOnAdd();
     return this.get(id) ?? item;
   }
 
   /** Forget every offloaded item. */
   clearOffload(): void {
-    this.#offload = [];
+    this.#offload = new Map();
   }
 
   #pushOffload(item: ContextItem): void {
     if (this.#offloadLimit <= 0) return;
-    if (this.#offload.some((candidate) => candidate.id === item.id)) return;
-    this.#offload.push({ ...item, meta: { ...item.meta } } as ContextItem);
-    while (this.#offload.length > this.#offloadLimit) this.#offload.shift();
+    if (this.#offload.has(item.id)) return;
+    this.#offload.set(item.id, { ...item, meta: { ...item.meta } } as ContextItem);
+    while (this.#offload.size > this.#offloadLimit) {
+      const oldest = this.#offload.keys().next().value;
+      if (oldest === undefined) break;
+      this.#offload.delete(oldest);
+    }
   }
 
   /**
@@ -1124,8 +1179,7 @@ export class ContextGuard {
 
   #recount(estimator: TokenEstimator): void {
     this.#estimator = estimator;
-    this.#items = this.#items.map((item) => ({ ...item, tokens: estimateItemTokens(estimator, item) }) as ContextItem);
-    this.#tokenTotal = this.#items.reduce((sum, item) => sum + item.tokens, 0);
+    this.#setItems(this.#items.map((item) => ({ ...item, tokens: estimateItemTokens(estimator, item) }) as ContextItem));
     if (!this.#summarizer) this.#pruneOnAdd();
   }
 
@@ -1437,8 +1491,7 @@ export class ContextGuard {
       content: `Conversation summary:\n${content}`,
     };
     const withTokens = { ...item, tokens: estimateItemTokens(this.#estimator, item) } as MessageItem;
-    this.#items.push(withTokens);
-    this.#tokenTotal += withTokens.tokens;
+    this.#pushItem(withTokens);
     this.#emitter.emit("add", withTokens);
     return withTokens;
   }
@@ -1450,17 +1503,28 @@ export class ContextGuard {
    */
   #applyDrops(items: readonly ContextItem[], records: readonly EvictionRecord[]): void {
     if (items.length === 0) return;
-    const held = new Map(this.#items.map((item) => [item.id, item]));
+    const held = this.#ensureIndex().byId;
     const ids = new Set<string>();
     for (const item of items) {
       const current = held.get(item.id);
       if (!current || ids.has(item.id)) continue;
       ids.add(item.id);
-      this.#tokenTotal -= current.tokens;
       this.#pushOffload(current);
     }
     if (ids.size === 0) return;
-    this.#items = this.#items.filter((item) => !ids.has(item.id));
+    // Keep the index current instead of dropping it, so the next add does
+    // not rebuild it from scratch.
+    const index = this.#index;
+    this.#index = null;
+    this.#setItems(this.#items.filter((item) => !ids.has(item.id)));
+    if (index) {
+      for (const id of ids) {
+        const item = index.byId.get(id);
+        index.byId.delete(id);
+        if (item?.expiresAt !== undefined) index.expiring -= 1;
+      }
+      this.#index = index;
+    }
     for (const record of records) if (ids.has(record.id)) this.#record(record);
   }
 
@@ -1495,6 +1559,25 @@ export class ContextGuard {
     }
   }
 
+  /**
+   * Rank with `score()` when it is known to agree with `explain().total`:
+   * built-in strategies, and strategies with no `explain`. A custom
+   * `explain` stays the ranking source, as before.
+   */
+  #rankByScore(): boolean {
+    return !this.#strategy.explain || this.#builtIns.has(this.#strategy);
+  }
+
+  #score(item: ContextItem, ctx: ScoreContext): number {
+    try {
+      const total = this.#strategy.score(item, ctx);
+      return Number.isFinite(total) ? clamp01(total) : 0;
+    } catch {
+      // Same fallback as #explain, which records the warning when the item is dropped.
+      return this.#explain(item, ctx).total;
+    }
+  }
+
   #warnOnce(message: string, emit = true): void {
     if (this.#warnings.length < 50 && !this.#warnings.includes(message)) {
       this.#warnings.push(message);
@@ -1522,12 +1605,25 @@ export class ContextGuard {
       isProtected: (item) => this.#isProtected(item),
       now: ctx.wallClock ?? this.#wallClock(),
       explain: (item) => this.#explain(item, ctx),
+      ...(this.#rankByScore() ? { score: (item: ContextItem) => this.#score(item, ctx) } : {}),
       origin,
     });
   }
 
+  /**
+   * True when a trim could drop something: over a global limit, a kind
+   * sub-budget set, or an item with an expiry held. O(1) on the common path,
+   * so adding to a buffer with room left does not scan it.
+   */
+  #mayNeedTrim(): boolean {
+    if (this.#isOverBudget()) return true;
+    if (Object.keys(this.#kindBudgets).length > 0) return true;
+    return this.#ensureIndex().expiring > 0;
+  }
+
   #pruneOnAdd(): void {
     if (this.#deferTrim) return;
+    if (!this.#mayNeedTrim()) return;
     const trim = this.#trim("add");
     this.#applyDrops(trim.droppedItems, trim.dropped);
   }
