@@ -79,7 +79,12 @@ export function compareWorstFirst(a: Ranked, b: Ranked): number {
  * of the O(n log n) of a full sort. Same order as sorting with
  * {@link compareWorstFirst}.
  */
-function* worstFirst(entries: Ranked[]): Generator<Ranked> {
+function* worstFirst(entries: Ranked[], many = false): Generator<Ranked> {
+  if (many) {
+    // A large share will be taken: one native sort beats many heap pulls.
+    yield* entries.sort(compareWorstFirst);
+    return;
+  }
   const heap = entries;
   const n0 = heap.length;
   const siftDown = (start: number, size: number): void => {
@@ -245,7 +250,13 @@ export function planTrim(input: TrimInput): TrimPlan {
       ...(detail !== undefined ? { detail } : {}),
     });
   };
-  const scoreOf = input.score;
+  // The score-only fast path pays off when few items go (the add path);
+  // when a large share must go, every dropped item is explained anyway, so
+  // ranking by explanation avoids scoring those items twice.
+  const overTokens = input.totalTokens > 0 ? Math.max(0, input.totalTokens - maxTokens) / input.totalTokens : 0;
+  const overItems = items.length > 0 ? Math.max(0, items.length - maxItems) / items.length : 0;
+  const heavy = Math.max(overTokens, overItems) >= 0.2;
+  const scoreOf = heavy ? undefined : input.score;
   const keptCandidates = (filter?: (item: ContextItem) => boolean): Generator<Ranked> => {
     const entries: Ranked[] = [];
     for (const item of items) {
@@ -257,7 +268,7 @@ export function planTrim(input: TrimInput): TrimPlan {
         });
       }
     }
-    return worstFirst(entries);
+    return worstFirst(entries, heavy);
   };
 
   // 1. Expired.
