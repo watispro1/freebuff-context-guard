@@ -113,7 +113,10 @@ export interface RollingSummaryInput {
  */
 export function createRollingSummarizer(
   summarize: (input: RollingSummaryInput) => Promise<string> | string,
-): Summarizer & { readonly foldsSummaries: true } {
+): Summarizer & {
+  /** Marker: the guard passes the summaries it holds back in to be folded. */
+  readonly foldsSummaries: true;
+} {
   if (typeof summarize !== "function") throw new TypeError("createRollingSummarizer needs a function.");
   const summarizer: Summarizer = async (request) => {
     const previous: string[] = [];

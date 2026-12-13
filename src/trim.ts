@@ -54,8 +54,11 @@ export interface TrimPlan {
 
 const NO_PARTS: Readonly<Record<string, number>> = Object.freeze({});
 
-interface Ranked {
+/** An item with its score explanation, as {@link compareWorstFirst} orders them. */
+export interface Ranked {
+  /** The item. */
   readonly item: ContextItem;
+  /** Its score explanation. */
   readonly explanation: ScoreExplanation;
 }
 

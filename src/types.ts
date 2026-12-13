@@ -256,11 +256,26 @@ export interface PinOptions {
 
 /** Union of all add inputs, used by {@link ContextGuard.add}. */
 export type AddItemInput =
-  | ({ kind: "message" } & AddMessageInput)
-  | ({ kind: "file" } & AddFileChunkInput)
-  | ({ kind: "tool-result" } & AddToolResultInput)
-  | ({ kind: "plan-step" } & AddPlanStepInput)
-  | ({ kind: "image" } & AddImageInput);
+  | ({
+      /** Item kind. */
+      kind: "message";
+    } & AddMessageInput)
+  | ({
+      /** Item kind. */
+      kind: "file";
+    } & AddFileChunkInput)
+  | ({
+      /** Item kind. */
+      kind: "tool-result";
+    } & AddToolResultInput)
+  | ({
+      /** Item kind. */
+      kind: "plan-step";
+    } & AddPlanStepInput)
+  | ({
+      /** Item kind. */
+      kind: "image";
+    } & AddImageInput);
 
 /** Model families with built-in heuristic token profiles. */
 export type ModelFamily =
@@ -731,9 +746,29 @@ export interface GuardStats {
   /** Tokens of protected items. */
   readonly protectedTokens: number;
   /** Item count and tokens per kind. */
-  readonly byKind: Readonly<Record<ItemKind, { readonly items: number; readonly tokens: number }>>;
+  readonly byKind: Readonly<
+    Record<
+      ItemKind,
+      {
+        /** Items of this kind. */
+        readonly items: number;
+        /** Tokens of this kind. */
+        readonly tokens: number;
+      }
+    >
+  >;
   /** Items and tokens per named section (items without a section are not listed). */
-  readonly bySection: Readonly<Record<string, { readonly items: number; readonly tokens: number }>>;
+  readonly bySection: Readonly<
+    Record<
+      string,
+      {
+        /** Items in this section. */
+        readonly items: number;
+        /** Tokens in this section. */
+        readonly tokens: number;
+      }
+    >
+  >;
   /** Tokens reserved for the response (`maxOutputTokens`). */
   readonly reserved: number;
   /** Ids of items currently streaming (protected until their stream ends). */

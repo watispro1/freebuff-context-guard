@@ -369,7 +369,16 @@ export interface TokenizerEstimatorOptions {
 /** Estimator returned by {@link createTokenizerEstimator}, with cache counters. */
 export interface TokenizerEstimator extends TokenEstimator {
   /** Cache and fallback counters, for diagnostics. */
-  stats(): { readonly hits: number; readonly misses: number; readonly fallbacks: number; readonly cached: number };
+  stats(): {
+    /** Counts served from the cache. */
+    readonly hits: number;
+    /** Counts computed by the tokenizer. */
+    readonly misses: number;
+    /** Counts computed by the fallback estimator after a tokenizer failure. */
+    readonly fallbacks: number;
+    /** Texts currently cached. */
+    readonly cached: number;
+  };
   /** Forget every cached count. */
   clearCache(): void;
 }
@@ -606,8 +615,11 @@ export interface CalibrationResult {
   readonly rows: readonly {
     /** Sample label or index. */
     readonly label: string;
+    /** Tokens the estimator counted. */
     readonly estimated: number;
+    /** Tokens the reference tokenizer counted. */
     readonly measured: number;
+    /** `(estimated - measured) / measured`, in percent. */
     readonly errorPct: number;
   }[];
 }

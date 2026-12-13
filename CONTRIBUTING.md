@@ -9,8 +9,13 @@ npm install
 npm run lint
 npm run typecheck
 npm test
-npm run verify   # everything CI runs, including check:dist
+npm run verify       # lint, typecheck, build, tests, check:dist
+npm run check:types  # are-the-types-wrong on the packed tarball
+npm run smoke        # install the tarball in a temp project and use it
+npm run docs         # TypeDoc HTML in docs/api/ (gitignored)
 ```
+
+CI runs all of these except `docs`.
 
 `npm install` is the supported path. This repository does not commit a
 lockfile, so use `npm install`, not `npm ci`.

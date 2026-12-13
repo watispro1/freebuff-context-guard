@@ -62,14 +62,31 @@ jobs:
           path: coverage/
           retention-days: 7
 
+  # The packed tarball as a consumer sees it: are-the-types-wrong (node16 and
+  # bundler resolution) and an install in a clean project (ESM, CJS, tsc
+  # NodeNext types, the fcg binary).
+  package:
+    name: package (attw + smoke)
+    runs-on: ubuntu-latest
+    steps:
+      - uses: actions/checkout@v4
+      - uses: actions/setup-node@v4
+        with:
+          node-version: 22
+      - run: npm install --no-audit --no-fund
+      - run: npm run build
+      - run: npm run check:types
+      - run: npm run smoke
+
   # Branch protection requires a check named "verify". It passes only when
-  # every matrix leg and the coverage run pass.
+  # every matrix leg, the coverage run and the package job pass.
   verify:
     runs-on: ubuntu-latest
-    needs: [test, coverage]
+    needs: [test, coverage, package]
     if: always()
     steps:
       - name: All checks passed
         run: |
           test "${{ needs.test.result }}" = "success"
           test "${{ needs.coverage.result }}" = "success"
+          test "${{ needs.package.result }}" = "success"

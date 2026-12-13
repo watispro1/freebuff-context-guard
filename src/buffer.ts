@@ -399,6 +399,15 @@ export class ContextGuard {
     });
   }
 
+  /**
+   * Restore a guard from a JSON string written by `serialize()` / `toJSON()`.
+   *
+   * @param json - Saved state.
+   * @param overrides - Options that win over the persisted values (for
+   *   example a tokenizer or summarizer, which are never saved).
+   * @throws {@link StateParseError} when the text is not valid JSON.
+   * @throws {@link StateMigrationError} when the state cannot be migrated.
+   */
   static fromJSON(json: string, overrides: Partial<ContextGuardOptions> = {}): ContextGuard {
     const state = parseState(json);
     const guard = new ContextGuard(stateToGuardOptions(state, overrides));
@@ -2041,4 +2050,5 @@ export class ContextStream {
   }
 }
 
+/** Every item kind, in the order stats and reports list them. */
 export const ITEM_KIND_ORDER: readonly ItemKind[] = Object.freeze(["message", "file", "tool-result", "plan-step", "image"]);

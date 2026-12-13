@@ -20,7 +20,7 @@ export * from "./scoring/relevance.js";
 export * from "./scoring/registry.js";
 export * from "./buffer.js";
 export * from "./store.js";
-export { planTrim, compareWorstFirst, type TrimInput, type TrimPlan } from "./trim.js";
+export { planTrim, compareWorstFirst, type Ranked, type TrimInput, type TrimPlan } from "./trim.js";
 export * from "./summarize.js";
 export * from "./explain.js";
 export * from "./dedupe.js";

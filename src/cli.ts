@@ -385,7 +385,8 @@ function parseKindBudget(value: string, flag: string): [ItemKind, number] {
  * @param argv - Arguments without `node` and the script path.
  * @param base - Values from a config file. Flags override them. Pin arrays
  * from the config are kept; `--pin` and friends append to them.
- * @throws {@link CliUsageError} for unknown flags or missing values.
+ * @throws `CliUsageError` (exported from the main entry) for unknown flags or
+ *   missing values.
  */
 export function parseArgs(argv: readonly string[], base: Partial<CliOptions> = {}): CliOptions {
   const options: CliOptions = {
