@@ -3,8 +3,25 @@
  * mutates items and never reads the clock or the strategy itself; the guard
  * passes both in.
  */
-import type { ContextItem, EvictionReason, EvictionRecord, ItemKind, ScoreExplanation } from "./types.js";
-import { itemLabel } from "./scoring/utils.js";
+import type {
+  CachePrefixReport,
+  ContextItem,
+  EvictionReason,
+  EvictionRecord,
+  ItemKind,
+  ScoreExplanation,
+} from "./types.js";
+import { clamp01, itemLabel } from "./scoring/utils.js";
+
+/** Prompt-cache prefix descriptor passed to {@link planTrim}. */
+export interface TrimCachePrefix {
+  /** True for items inside the stable prefix boundary. */
+  readonly isPrefix: (item: ContextItem) => boolean;
+  /** `protect` drops non-prefix items first; `penalize` scales prefix scores. */
+  readonly mode: "protect" | "penalize";
+  /** Score multiplier for prefix items in `penalize` mode, in `[0, 1]`. */
+  readonly penalty: number;
+}
 
 /** Input of {@link planTrim}. */
 export interface TrimInput {
@@ -40,6 +57,8 @@ export interface TrimInput {
    * the room the larger drops left. Default `true`.
    */
   readonly backfill?: boolean;
+  /** Optional prompt-cache prefix protection or score penalty. */
+  readonly cachePrefix?: TrimCachePrefix;
 }
 
 /** Result of {@link planTrim}. */
@@ -50,6 +69,8 @@ export interface TrimPlan {
   readonly droppedItems: readonly ContextItem[];
   /** One record per dropped item, same order. */
   readonly dropped: readonly EvictionRecord[];
+  /** Prompt-cache preservation estimate, present when `cachePrefix` was given. */
+  readonly cachePrefix?: CachePrefixReport;
 }
 
 const NO_PARTS: Readonly<Record<string, number>> = Object.freeze({});
@@ -184,18 +205,53 @@ export function planTrim(input: TrimInput): TrimPlan {
   const sectionBudgets = Object.entries(input.sectionBudgets ?? {}).filter(
     (entry): entry is [string, number] => typeof entry[1] === "number" && Number.isFinite(entry[1]),
   );
+  const cache = input.cachePrefix;
+  const protectPrefix = cache?.mode === "protect" ? cache.isPrefix : undefined;
+  let prefixItems = 0;
+  let prefixTokens = 0;
+  if (cache) {
+    for (const item of items) {
+      if (cache.isPrefix(item)) {
+        prefixItems += 1;
+        prefixTokens += item.tokens;
+      }
+    }
+  }
+  let keptPrefixItems = prefixItems;
+  let keptPrefixTokens = prefixTokens;
+  const cacheReport = (): { cachePrefix?: CachePrefixReport } =>
+    cache
+      ? {
+          cachePrefix: {
+            mode: cache.mode,
+            prefixItems,
+            prefixTokens,
+            keptPrefixItems,
+            keptPrefixTokens,
+            preservation: prefixTokens > 0 ? clamp01(keptPrefixTokens / prefixTokens) : 1,
+          },
+        }
+      : {};
   const hasExpiry = items.some((item) => item.expiresAt !== undefined);
   if (!hasExpiry && kindBudgets.length === 0 && sectionBudgets.length === 0 && input.totalTokens <= maxTokens && items.length <= maxItems) {
-    return { keptIds: new KeptIds(items, new Set()), droppedItems: [], dropped: [] };
+    return { keptIds: new KeptIds(items, new Set()), droppedItems: [], dropped: [], ...cacheReport() };
   }
 
   // Explanations are memoized by item identity; every item is scored at
-  // most once per plan.
+  // most once per plan. In `penalize` mode, prefix scores are scaled down
+  // before ranking and recording.
   const explanations = new Map<ContextItem, ScoreExplanation>();
   const explain = (item: ContextItem): ScoreExplanation => {
     let explanation = explanations.get(item);
     if (!explanation) {
       explanation = input.explain(item);
+      if (cache?.mode === "penalize" && cache.isPrefix(item)) {
+        explanation = {
+          ...explanation,
+          total: clamp01(explanation.total * cache.penalty),
+          notes: [...(explanation.notes ?? []), `cache-prefix penalty ×${cache.penalty}`],
+        };
+      }
       explanations.set(item, explanation);
     }
     return explanation;
@@ -236,6 +292,10 @@ export function planTrim(input: TrimInput): TrimPlan {
     kept.delete(item);
     usedTokens -= item.tokens;
     usedCount -= 1;
+    if (cache?.isPrefix(item)) {
+      keptPrefixItems -= 1;
+      keptPrefixTokens -= item.tokens;
+    }
     if (kindUsed.has(item.kind)) kindUsed.set(item.kind, kindUsed.get(item.kind)! - item.tokens);
     if (item.section !== undefined && sectionUsed.has(item.section)) {
       sectionUsed.set(item.section, sectionUsed.get(item.section)! - item.tokens);
@@ -259,7 +319,13 @@ export function planTrim(input: TrimInput): TrimPlan {
   const overTokens = input.totalTokens > 0 ? Math.max(0, input.totalTokens - maxTokens) / input.totalTokens : 0;
   const overItems = items.length > 0 ? Math.max(0, items.length - maxItems) / items.length : 0;
   const heavy = Math.max(overTokens, overItems) >= 0.2;
-  const scoreOf = heavy ? undefined : input.score;
+  const rawScore = heavy ? undefined : input.score;
+  const scoreOf = rawScore
+    ? (item: ContextItem): number => {
+        const value = rawScore(item);
+        return cache?.mode === "penalize" && cache.isPrefix(item) ? clamp01(value * cache.penalty) : value;
+      }
+    : undefined;
   const keptCandidates = (filter?: (item: ContextItem) => boolean): Generator<Ranked> => {
     const entries: Ranked[] = [];
     for (const item of items) {
@@ -273,6 +339,21 @@ export function planTrim(input: TrimInput): TrimPlan {
     }
     return worstFirst(entries, heavy);
   };
+  // In `protect` mode, the first round ranks only non-prefix items. A second
+  // round runs only if the budget is still not met, so prefix items go last.
+  const withPrefixRounds = (round: (includePrefix: boolean) => void): void => {
+    if (!protectPrefix) {
+      round(true);
+      return;
+    }
+    round(false);
+    round(true);
+  };
+  const matchesPrefixRound = (includePrefix: boolean, filter?: (item: ContextItem) => boolean) =>
+    (item: ContextItem): boolean => {
+      if (protectPrefix && protectPrefix(item) !== includePrefix) return false;
+      return !filter || filter(item);
+    };
 
   // 1. Expired.
   if (hasExpiry) {
@@ -287,19 +368,25 @@ export function planTrim(input: TrimInput): TrimPlan {
   // backfill pass never rescans the items.
   for (const [kind, budget] of kindBudgets) {
     if ((kindUsed.get(kind) ?? 0) <= budget) continue;
-    for (const entry of keptCandidates((item) => item.kind === kind)) {
-      if ((kindUsed.get(kind) ?? 0) <= budget) break;
-      drop(entry.item, "kind-budget", `${kind} items use more than their ${budget}-token sub-budget`);
-    }
+    withPrefixRounds((includePrefix) => {
+      if ((kindUsed.get(kind) ?? 0) <= budget) return;
+      for (const entry of keptCandidates(matchesPrefixRound(includePrefix, (item) => item.kind === kind))) {
+        if ((kindUsed.get(kind) ?? 0) <= budget) break;
+        drop(entry.item, "kind-budget", `${kind} items use more than their ${budget}-token sub-budget`);
+      }
+    });
   }
 
   // 2b. Section sub-budgets.
   for (const [section, budget] of sectionBudgets) {
     if ((sectionUsed.get(section) ?? 0) <= budget) continue;
-    for (const entry of keptCandidates((item) => item.section === section)) {
-      if ((sectionUsed.get(section) ?? 0) <= budget) break;
-      drop(entry.item, "section-budget", `section "${section}" uses more than its ${budget}-token sub-budget`);
-    }
+    withPrefixRounds((includePrefix) => {
+      if ((sectionUsed.get(section) ?? 0) <= budget) return;
+      for (const entry of keptCandidates(matchesPrefixRound(includePrefix, (item) => item.section === section))) {
+        if ((sectionUsed.get(section) ?? 0) <= budget) break;
+        drop(entry.item, "section-budget", `section "${section}" uses more than its ${budget}-token sub-budget`);
+      }
+    });
   }
 
   // 3. Items that can never fit.
@@ -316,14 +403,18 @@ export function planTrim(input: TrimInput): TrimPlan {
     }
   }
 
-  // 4. Global limits, worst first.
+  // 4. Global limits, worst first. In `protect` mode non-prefix items go in
+  // round 1 and prefix items only in round 2, if still over budget.
   const globalDrops: ContextItem[] = [];
   if (usedTokens > maxTokens || usedCount > maxItems) {
-    for (const entry of keptCandidates()) {
-      if (usedTokens <= maxTokens && usedCount <= maxItems) break;
-      drop(entry.item, usedTokens > maxTokens ? "token-budget" : "item-limit");
-      globalDrops.push(entry.item);
-    }
+    withPrefixRounds((includePrefix) => {
+      if (usedTokens <= maxTokens && usedCount <= maxItems) return;
+      for (const entry of keptCandidates(matchesPrefixRound(includePrefix))) {
+        if (usedTokens <= maxTokens && usedCount <= maxItems) break;
+        drop(entry.item, usedTokens > maxTokens ? "token-budget" : "item-limit");
+        globalDrops.push(entry.item);
+      }
+    });
   }
 
   // 5. Backfill, best first.
@@ -346,6 +437,10 @@ export function planTrim(input: TrimInput): TrimPlan {
       kept.add(item);
       usedTokens += item.tokens;
       usedCount += 1;
+      if (cache?.isPrefix(item)) {
+        keptPrefixItems += 1;
+        keptPrefixTokens += item.tokens;
+      }
       if (kindUsed.has(item.kind)) kindUsed.set(item.kind, kindUsed.get(item.kind)! + item.tokens);
       if (item.section !== undefined && sectionUsed.has(item.section)) {
         sectionUsed.set(item.section, sectionUsed.get(item.section)! + item.tokens);
@@ -356,9 +451,10 @@ export function planTrim(input: TrimInput): TrimPlan {
         keptIds: new KeptIds(items, removed),
         droppedItems: droppedItems.filter((item) => !restored.has(item.id)),
         dropped: dropped.filter((record) => !restored.has(record.id)),
+        ...cacheReport(),
       };
     }
   }
 
-  return { keptIds: new KeptIds(items, removed), droppedItems, dropped };
+  return { keptIds: new KeptIds(items, removed), droppedItems, dropped, ...cacheReport() };
 }

@@ -6,6 +6,7 @@
  * Version `0` (the early flat `messages` shape) is migrated automatically.
  */
 import type {
+  CachePrefixOptions,
   ContextItem,
   ContextGuardOptions,
   DedupeOptions,
@@ -48,6 +49,8 @@ export interface SerializedGuardOptions {
   protectSystem?: boolean;
   /** Duplicate merging options, when enabled. */
   dedupe?: DedupeOptions;
+  /** Prompt-cache prefix options, when enabled. */
+  cachePrefix?: CachePrefixOptions;
   /** Per-kind sub-budgets, when set. */
   kindBudgets?: Partial<Record<ItemKind, number>>;
   /** Tokens reserved for the response, when set. */
@@ -298,6 +301,7 @@ function normalizeOptions(raw: Record<string, unknown>): SerializedGuardOptions 
     }
   }
   const dedupe = options.dedupe === true ? {} : isRecord(options.dedupe) ? (options.dedupe as DedupeOptions) : undefined;
+  const cachePrefix = options.cachePrefix === true ? {} : isRecord(options.cachePrefix) ? (options.cachePrefix as CachePrefixOptions) : undefined;
   const reserve = asNumber(options.maxOutputTokens);
   const sectionBudgets: Record<string, number> = {};
   if (isRecord(options.sectionBudgets)) {
@@ -322,6 +326,7 @@ function normalizeOptions(raw: Record<string, unknown>): SerializedGuardOptions 
     ...(maxItemTokens !== undefined && maxItemTokens > 0 ? { maxItemTokens } : {}),
     ...(options.protectSystem === true ? { protectSystem: true } : {}),
     ...(dedupe !== undefined ? { dedupe } : {}),
+    ...(cachePrefix !== undefined ? { cachePrefix } : {}),
     ...(Object.keys(kindBudgets).length > 0 ? { kindBudgets } : {}),
     ...(reserve !== undefined && reserve > 0 && reserve < maxTokens ? { maxOutputTokens: reserve } : {}),
     ...(Object.keys(sectionBudgets).length > 0 ? { sectionBudgets } : {}),
@@ -442,6 +447,7 @@ export function stateToGuardOptions(
     ...(state.options.maxItemTokens !== undefined ? { maxItemTokens: state.options.maxItemTokens } : {}),
     ...(state.options.protectSystem ? { protectSystem: true } : {}),
     ...(state.options.dedupe ? { dedupe: state.options.dedupe } : {}),
+    ...(state.options.cachePrefix ? { cachePrefix: state.options.cachePrefix } : {}),
     ...(state.options.kindBudgets ? { kindBudgets: state.options.kindBudgets } : {}),
     // A persisted response reserve is kept unless an overriding budget is too small for it.
     ...(state.options.maxOutputTokens !== undefined && state.options.maxOutputTokens < (overrides.maxTokens ?? state.options.maxTokens)

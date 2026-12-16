@@ -17,6 +17,7 @@ export * from "./scoring/composite.js";
 export * from "./scoring/priority-ttl.js";
 export * from "./scoring/weighted.js";
 export * from "./scoring/relevance.js";
+export * from "./scoring/bm25.js";
 export * from "./scoring/registry.js";
 export * from "./buffer.js";
 export * from "./store.js";

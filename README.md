@@ -17,6 +17,9 @@ exactly what it dropped and why.
   set the window, reserve room for the response and pick the token profile.
 - **Explainable:** `explain()`, eviction events and history, `stats()`, and a
   dry-run `fcg inspect`.
+- **Cache-friendly:** `cachePrefix` protects a stable leading prefix so trims
+  drop from the tail and keep provider prompt caches warm, and reports the
+  estimated preservation.
 - **No model needed** to count tokens (a monotonic lexical estimator), or plug in
   your exact tokenizer through a cached hook.
 - Zero runtime dependencies. ESM and CJS with types. Node.js 20+ and Deno. MIT.
@@ -190,7 +193,8 @@ register your own on `guard.strategies`.
 | `recency-role` (default) | Recent turns, weighted by role | General chat and agent loops |
 | `importance` | Items matching your `paths`, `symbols`, `terms` | You know which files matter |
 | `semantic` | Items similar to `goal` (lexical or your embedder) | The task is stated up front |
-| `relevance` | Blend of similarity to `goal` and recency; pluggable sync `similarity` | You have cached embeddings or BM25 |
+| `relevance` | Blend of similarity to `goal` and recency; pluggable sync `similarity` | You have cached embeddings or a custom similarity hook |
+| `bm25` | Okapi BM25 / IDF-weighted match to `goal` over the current buffer, plus recency | Rare identifiers and stack frames matter; zero dependencies |
 | `composite` | Weighted mean of recency-role, importance, semantic, priority, TTL | A balanced default for coding agents |
 | `priority` | Higher `priority` | Blending with `createWeightedStrategy()` |
 | `ttl` | More lifetime left | Blending with `createWeightedStrategy()` |
@@ -203,14 +207,36 @@ and `summarizerTimeoutMs`) and call `compactAsync()`. `createExtractiveSummarize
 needs no model; `createRollingSummarizer()` keeps one summary that grows by levels.
 A summary must be smaller than what it replaces.
 
+## Prompt-cache-aware eviction
+
+Providers discount prompt-prefix cache hits heavily, and evicting one early
+item changes every token after it. Set `cachePrefix` to keep the leading items
+stable and trim from the tail:
+
+```ts
+const guard = new ContextGuard({
+  maxTokens: 8000,
+  cachePrefix: { mode: "protect", items: 2 }, // or { tokens: 1500 } / { ratio: 0.5 }
+});
+```
+
+- `mode: "protect"` (default) drops items outside the prefix first and touches
+  prefix items only when the budget still cannot be met.
+- `mode: "penalize"` multiplies prefix scores by `penalty` (default `0.25`) so
+  they rank lower without being hard-protected.
+- The boundary is the longest leading run of held items within `items` and
+  `tokens` (or `ratio` of the input budget; `0.5` when neither is set).
+- `exportWithReport().cachePrefix` reports `prefixItems`, `prefixTokens`,
+  `keptPrefixItems`, `keptPrefixTokens` and `preservation` (`kept / total`).
+
 ## API overview
 
 | Area | Exports |
 | --- | --- |
-| Buffer | `ContextGuard` (`add*`, `export`, `exportWithReport`, `compact`, `compactAsync`, `explain`, `explainBudget`, `stats`, `stream`, `snapshot`/`restore`, `on`/`off`), `ContextGuard.forModel`, `planTrim` |
+| Buffer | `ContextGuard` (`add*`, `export`, `exportWithReport`, `compact`, `compactAsync`, `explain`, `explainBudget`, `stats`, `stream`, `snapshot`/`restore`, `on`/`off`, `cachePrefix`), `ContextGuard.forModel`, `planTrim` |
 | Messages | `fitMessages`, `fitMessagesAsync` |
 | Models and tokens | `MODEL_PRESETS`, `resolveModelPreset`, `parseTokenCount`, `createHeuristicEstimator`, `createTokenizerEstimator`, `lexicalCount` |
-| Scoring | `create*Strategy`, `createWeightedStrategy`, `lexicalSimilarity`, `StrategyRegistry` |
+| Scoring | `create*Strategy` (including `createBm25Strategy`), `createWeightedStrategy`, `lexicalSimilarity`, `StrategyRegistry` |
 | Summaries | `createExtractiveSummarizer`, `createRollingSummarizer` |
 | State | `guard.serialize()`, `deserialize`, `parseState`, `saveGuard`/`loadGuard`, `MemoryStore`, `JsonFileStore` (`/node`) |
 | Adapters | `toOpenAIMessages`, `toAnthropicPayload`, `toGeminiPayload`, `toMistralMessages`, `from*` readers, `parseTranscript` |
