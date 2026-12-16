@@ -1,13 +1,22 @@
 # Changelog
 
+## Links
+
+- [0.6.0]: https://github.com/watispro1/freebuff-context-guard/compare/v0.5.0...v0.6.0
+- [0.5.0]: https://github.com/watispro1/freebuff-context-guard/compare/v0.4.0...v0.5.0
+- [0.4.0]: https://github.com/watispro1/freebuff-context-guard/compare/v0.3.0...v0.4.0
+- [0.3.0]: https://github.com/watispro1/freebuff-context-guard/compare/v0.2.0...v0.3.0
+- [0.2.0]: https://github.com/watispro1/freebuff-context-guard/compare/v0.1.0...v0.2.0
+- [0.1.0]: https://github.com/watispro1/freebuff-context-guard/releases/tag/v0.1.0
+
 All notable changes to this project are documented here. The format follows
 [Keep a Changelog](https://keepachangelog.com/en/1.1.0/), and this project uses
 [Semantic Versioning](https://semver.org/spec/v2.0.0.html).
 
-## [Unreleased]
+## [0.6.0] - 2026-12-16
 
-Additive features on a review branch; version stays `0.5.0`. Existing defaults,
-reports and state files behave as before.
+Minor release. Additive features: existing defaults, reports and state files
+behave as in 0.5.0.
 
 ### Added
 

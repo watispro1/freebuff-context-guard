@@ -1,6 +1,6 @@
 {
   "name": "freebuff-context-guard",
-  "version": "0.5.0",
+  "version": "0.6.0",
   "description": "Budget-bounded context and memory buffer for AI coding agents: typed items, priorities, TTLs, dedupe, per-kind budgets, pluggable eviction scoring, summarization with fallback, explainable evictions, exact-tokenizer hooks and a CLI.",
   "keywords": [
     "llm",

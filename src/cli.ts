@@ -25,7 +25,7 @@ import { MODEL_PRESETS, BUDGET_PRESETS, parseTokenCount, resolveModelPreset } fr
 import { fitMessages, type ChatFormat } from "./messages.js";
 
 /** CLI version, matched to `package.json`. */
-export const CLI_VERSION = "0.5.0";
+export const CLI_VERSION = "0.6.0";
 
 /** CLI commands. `trim` is the default. */
 export type CliCommand = "trim" | "inspect" | "fit" | "bench" | "models" | "completion" | "doctor" | "help";
