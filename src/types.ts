@@ -45,6 +45,12 @@ export interface ItemBase {
    * (`sectionBudgets`) and be cleared together with `clearSection()`.
    */
   section?: string;
+  /**
+   * Optional atomic eviction group id (for example a tool call id). Items
+   * sharing a group are always kept or evicted together, and if any member is
+   * protected the entire group is protected.
+   */
+  group?: string;
 }
 
 /** A chat message item: system, user, assistant or tool. */
@@ -144,6 +150,8 @@ export interface AddMessageInput {
   expiresAt?: number;
   /** Named section (scope) for the item. */
   section?: string;
+  /** Atomic eviction group id; items in the same group stay or leave together. */
+  group?: string;
 }
 
 /** Accepted input for {@link ContextGuard.addFileChunk}. */
@@ -172,6 +180,8 @@ export interface AddFileChunkInput {
   expiresAt?: number;
   /** Named section (scope) for the item. */
   section?: string;
+  /** Atomic eviction group id; items in the same group stay or leave together. */
+  group?: string;
 }
 
 /** Accepted input for {@link ContextGuard.addToolResult}. */
@@ -196,6 +206,8 @@ export interface AddToolResultInput {
   expiresAt?: number;
   /** Named section (scope) for the item. */
   section?: string;
+  /** Atomic eviction group id; items in the same group stay or leave together. */
+  group?: string;
 }
 
 /** Accepted input for {@link ContextGuard.addImage}. */
@@ -222,6 +234,8 @@ export interface AddImageInput {
   expiresAt?: number;
   /** Named section (scope) for the item. */
   section?: string;
+  /** Atomic eviction group id; items in the same group stay or leave together. */
+  group?: string;
 }
 
 /** Accepted input for {@link ContextGuard.addPlanStep}. */
@@ -246,6 +260,8 @@ export interface AddPlanStepInput {
   expiresAt?: number;
   /** Named section (scope) for the item. */
   section?: string;
+  /** Atomic eviction group id; items in the same group stay or leave together. */
+  group?: string;
 }
 
 /** Options accepted by pin operations. */
@@ -661,6 +677,12 @@ export interface ContextGuardOptions {
   summarizerTimeoutMs?: number;
   /** Number of eviction records kept by `evictionHistory()`. Default `200`. */
   historyLimit?: number;
+  /**
+   * Emit a `budget-warning` event when buffer utilization (`tokens / budget`)
+   * reaches or exceeds this ratio in `(0, 1]`, for example `0.85`. Fires once
+   * per upward crossing.
+   */
+  utilizationWarningThreshold?: number;
 }
 
 /** Options for duplicate merging. */
@@ -717,6 +739,8 @@ export interface ResolvedContextGuardOptions {
   readonly inputBudget: number;
   /** True when a fallback summarizer is configured. */
   readonly hasFallbackSummarizer: boolean;
+  /** Utilization ratio in `(0, 1]` that triggers `budget-warning`, when configured. */
+  readonly utilizationWarningThreshold?: number;
 }
 
 /** Summary statistics from {@link ContextGuard.stats}. */
@@ -813,6 +837,18 @@ export interface ItemExplanation {
   readonly message: string;
 }
 
+/** Payload of the `budget-warning` event emitted when utilization crosses a threshold. */
+export interface BudgetWarningEvent {
+  /** Estimated tokens currently held. */
+  readonly tokens: number;
+  /** Input token budget. */
+  readonly budget: number;
+  /** Current utilization (`tokens / budget`). */
+  readonly utilization: number;
+  /** Configured threshold that was crossed. */
+  readonly threshold: number;
+}
+
 /** Events emitted by {@link ContextGuard.on}. */
 export interface GuardEventMap {
   /** An item entered the buffer (added, recalled or a summary). */
@@ -823,6 +859,8 @@ export interface GuardEventMap {
   summarize: SummaryRecord;
   /** A non-fatal problem, for example a failed summarizer. */
   warning: string;
+  /** Buffer utilization crossed `utilizationWarningThreshold`. */
+  "budget-warning": BudgetWarningEvent;
 }
 
 /** Listener for one {@link GuardEventMap} event. */

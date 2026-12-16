@@ -156,6 +156,13 @@ function assertSection(section: unknown): asserts section is string | undefined 
   }
 }
 
+/** Validate an atomic group id. */
+function assertGroup(group: unknown): asserts group is string | undefined {
+  if (group !== undefined && (typeof group !== "string" || group.trim().length === 0)) {
+    throw new InvalidItemError("Item group must be a non-empty string when provided.");
+  }
+}
+
 /** Validate TTL input fields and turn them into an absolute expiry. */
 function resolveExpiry(
   input: { ttlMs?: number; expiresAt?: number },
@@ -232,6 +239,8 @@ export class ContextGuard {
   readonly #fallbackSummarizer: Summarizer | undefined;
   readonly #summarizerTimeoutMs: number | undefined;
   readonly #historyLimit: number;
+  #utilizationWarningThreshold: number | undefined;
+  #budgetWarningActive = false;
   readonly #emitter: GuardEmitter;
   /** Built-in strategy instances, whose `score()` always equals `explain().total`. */
   #builtIns: WeakSet<ScoringStrategy> = new WeakSet();
@@ -306,9 +315,16 @@ export class ContextGuard {
         `maxOutputTokens must be at least 0 and below maxTokens (${options.maxTokens}), got ${String(options.maxOutputTokens)}.`,
       );
     }
+    const warningThreshold = options.utilizationWarningThreshold;
+    if (warningThreshold !== undefined && (!Number.isFinite(warningThreshold) || warningThreshold <= 0 || warningThreshold > 1)) {
+      throw new InvalidBudgetError(
+        `utilizationWarningThreshold must be a finite number in (0, 1], got ${String(warningThreshold)}.`,
+      );
+    }
 
     this.#reserve = reserve;
     this.#maxTokens = options.maxTokens - reserve;
+    this.#utilizationWarningThreshold = warningThreshold;
     this.#sectionBudgets = resolveSectionBudgets(options.sectionBudgets);
     this.#maxItems = maxItems;
     this.#maxItemTokens = maxItemTokens;
@@ -460,6 +476,9 @@ export class ContextGuard {
       dedupe: this.#dedupe === false ? false : { ...this.#dedupe },
       kindBudgets: { ...this.#kindBudgets },
       hasFallbackSummarizer: this.#fallbackSummarizer !== undefined,
+      ...(this.#utilizationWarningThreshold !== undefined
+        ? { utilizationWarningThreshold: this.#utilizationWarningThreshold }
+        : {}),
     };
   }
 
@@ -530,7 +549,98 @@ export class ContextGuard {
   }
 
   /**
-   * Subscribe to guard events: `add`, `evict`, `summarize` and `warning`.
+   * True when buffer utilization has reached or exceeded `threshold` (default
+   * `0.85`), or when the held item count exceeds `maxItems`. Useful for
+   * triggering proactive compaction before hitting 100% of the context window.
+   *
+   * @param threshold - Utilization ratio in `(0, 1]`. Default `0.85`.
+   */
+  shouldCompact(threshold = 0.85): boolean {
+    if (!Number.isFinite(threshold) || threshold <= 0 || threshold > 1) {
+      throw new InvalidBudgetError(`threshold must be a finite number in (0, 1], got ${String(threshold)}.`);
+    }
+    return this.#tokenTotal / this.#maxTokens >= threshold || this.#items.length > this.#maxItems;
+  }
+
+  /**
+   * Dry-run check: returns `true` when adding `input` (a token count, raw
+   * text string, or typed {@link AddItemInput}) fits inside the remaining
+   * global budget, item limit, and any matching kind/section sub-budgets
+   * without triggering eviction.
+   */
+  canFit(input: AddItemInput | string | number): boolean {
+    if (this.#items.length + 1 > this.#maxItems) return false;
+    if (typeof input === "number") {
+      if (!Number.isFinite(input) || input < 0) {
+        throw new InvalidBudgetError(`Token count must be a non-negative finite number, got ${String(input)}.`);
+      }
+      return this.#tokenTotal + input <= this.#maxTokens;
+    }
+    if (typeof input === "string") {
+      const tokens = Math.max(1, this.#estimator.count(input) + 4);
+      return this.#tokenTotal + tokens <= this.#maxTokens;
+    }
+    const probe = this.#probeItem(input);
+    const tokens = estimateItemTokens(this.#estimator, probe);
+    if (this.#tokenTotal + tokens > this.#maxTokens) return false;
+    const kindLimit = this.#kindBudgets[probe.kind];
+    if (kindLimit !== undefined) {
+      let used = 0;
+      for (const item of this.#items) if (item.kind === probe.kind) used += item.tokens;
+      if (used + tokens > kindLimit) return false;
+    }
+    if (probe.section !== undefined && probe.section in this.#sectionBudgets) {
+      const sectionLimit = this.#sectionBudgets[probe.section]!;
+      let used = 0;
+      for (const item of this.#items) if (item.section === probe.section) used += item.tokens;
+      if (used + tokens > sectionLimit) return false;
+    }
+    return true;
+  }
+
+  #probeItem(input: AddItemInput): ContextItem {
+    const common = { id: "probe", seq: 0, tokens: 0, pinned: false, meta: {}, ...(input.section ? { section: input.section } : {}) };
+    switch (input.kind) {
+      case "message":
+        return { ...common, kind: "message", role: input.role, content: input.content, ...(input.name ? { name: input.name } : {}) };
+      case "file": {
+        const limited = this.#limitContent(input.content, undefined);
+        return { ...common, kind: "file", path: input.path, content: limited.content, ...(input.symbol ? { symbol: input.symbol } : {}) };
+      }
+      case "tool-result": {
+        const limited = this.#limitContent(input.content, undefined);
+        return { ...common, kind: "tool-result", tool: input.tool, content: limited.content };
+      }
+      case "image":
+        return { ...common, kind: "image", url: input.url, content: input.content ?? "", ...(input.detail ? { detail: input.detail } : {}) };
+      case "plan-step":
+        return { ...common, kind: "plan-step", step: input.step ?? 1, content: input.content };
+      default:
+        throw new InvalidItemError(`Unknown item kind "${String((input as { kind?: unknown }).kind)}".`);
+    }
+  }
+
+  #checkBudgetWarning(): void {
+    const threshold = this.#utilizationWarningThreshold;
+    if (threshold === undefined) return;
+    const utilization = this.#tokenTotal / this.#maxTokens;
+    if (utilization >= threshold) {
+      if (!this.#budgetWarningActive) {
+        this.#budgetWarningActive = true;
+        this.#emitter.emit("budget-warning", {
+          tokens: this.#tokenTotal,
+          budget: this.#maxTokens,
+          utilization,
+          threshold,
+        });
+      }
+    } else {
+      this.#budgetWarningActive = false;
+    }
+  }
+
+  /**
+   * Subscribe to guard events: `add`, `evict`, `summarize`, `warning` and `budget-warning`.
    * Listener errors are caught and turned into report warnings.
    *
    * @returns A function that removes the listener.
@@ -801,16 +911,17 @@ export class ContextGuard {
     pinned: boolean | undefined,
     meta: Record<string, unknown> | undefined,
     priority: number | undefined,
-    ttl: { ttlMs?: number; expiresAt?: number; section?: string } = {},
+    ttl: { ttlMs?: number; expiresAt?: number; section?: string; group?: string } = {},
   ): {
     id: string;
     seq: number;
     pinned: boolean;
     priority: number;
     meta: Record<string, unknown>;
-    expiry: { expiresAt?: number; addedAt?: number; section?: string };
+    expiry: { expiresAt?: number; addedAt?: number; section?: string; group?: string };
   } {
     assertSection(ttl.section);
+    assertGroup(ttl.group);
     if (id !== undefined && (typeof id !== "string" || id.trim().length === 0)) {
       throw new InvalidItemError("Item id must be a non-empty string when provided.");
     }
@@ -818,8 +929,9 @@ export class ContextGuard {
       throw new InvalidItemError(`Duplicate item id "${id}".`);
     }
     if (priority !== undefined) assertPriority(priority);
-    const expiry: { expiresAt?: number; addedAt?: number; section?: string } = resolveExpiry(ttl, this.#wallClock);
+    const expiry: { expiresAt?: number; addedAt?: number; section?: string; group?: string } = resolveExpiry(ttl, this.#wallClock);
     if (ttl.section !== undefined) expiry.section = ttl.section;
+    if (ttl.group !== undefined) expiry.group = ttl.group;
     const seq = this.#now();
     if (!Number.isFinite(seq)) throw new InvalidItemError("Clock returned a non-finite sequence number.");
     this.#clock = Math.max(this.#clock, seq);
@@ -839,6 +951,7 @@ export class ContextGuard {
     this.#pushItem(withTokens);
     this.#emitter.emit("add", withTokens);
     if (!this.#summarizer) this.#pruneOnAdd();
+    this.#checkBudgetWarning();
     return withTokens;
   }
 
@@ -1009,6 +1122,7 @@ export class ContextGuard {
     const tokens = estimateItemTokens(this.#estimator, updated);
     this.#replaceItem(item, { ...updated, tokens } as ContextItem);
     if (!this.#summarizer) this.#pruneOnAdd();
+    this.#checkBudgetWarning();
     return this.get(id);
   }
 
@@ -1101,6 +1215,7 @@ export class ContextGuard {
         reason: "manual",
         origin: "manual",
       });
+      this.#checkBudgetWarning();
     }
     return true;
   }
@@ -1132,6 +1247,7 @@ export class ContextGuard {
     this.#clock = 0;
     this.#history = [];
     this.#lifetime = emptyReasonCounts();
+    this.#budgetWarningActive = false;
   }
 
   /** Clear recorded evictions after the caller has reported them. */
@@ -1150,15 +1266,62 @@ export class ContextGuard {
 
   /**
    * Remove every item in a section, pinned ones included. Removals are
-   * recorded as `manual` drops.
+   * recorded as `manual` drops in a single O(n) pass.
    *
    * @param name - Section name.
    * @returns Number of items removed.
    */
   clearSection(name: string): number {
-    let removed = 0;
-    for (const item of this.section(name)) if (this.remove(item.id)) removed += 1;
-    return removed;
+    return this.#removeWhere((item) => item.section === name);
+  }
+
+  /**
+   * Items in an atomic eviction group, in insertion order.
+   *
+   * @param name - Group id.
+   */
+  group(name: string): ContextItem[] {
+    return this.#items.filter((item) => item.group === name);
+  }
+
+  /**
+   * Remove every item in an atomic group, pinned ones included. Removals are
+   * recorded as `manual` drops in a single O(n) pass.
+   *
+   * @param name - Group id.
+   * @returns Number of items removed.
+   */
+  clearGroup(name: string): number {
+    return this.#removeWhere((item) => item.group === name);
+  }
+
+  #removeWhere(predicate: (item: ContextItem) => boolean): number {
+    const victims: ContextItem[] = [];
+    const kept: ContextItem[] = [];
+    for (const item of this.#items) {
+      if (predicate(item)) victims.push(item);
+      else kept.push(item);
+    }
+    if (victims.length === 0) return 0;
+    for (const victim of victims) {
+      this.#streaming.delete(victim.id);
+      this.#pushOffload(victim);
+    }
+    this.#setItems(kept);
+    for (const victim of victims) {
+      this.#record({
+        id: victim.id,
+        kind: victim.kind,
+        label: itemLabel(victim),
+        tokens: victim.tokens,
+        score: 0,
+        parts: {},
+        reason: "manual",
+        origin: "manual",
+      });
+    }
+    this.#checkBudgetWarning();
+    return victims.length;
   }
 
   /**
@@ -1329,6 +1492,7 @@ export class ContextGuard {
     this.#maxTokens = window - reserve;
     if (budget.maxItems !== undefined) this.#maxItems = budget.maxItems;
     if (!this.#summarizer) this.#pruneOnAdd();
+    this.#checkBudgetWarning();
   }
 
   /**
@@ -1721,6 +1885,7 @@ export class ContextGuard {
       this.#index = index;
     }
     for (const record of records) if (ids.has(record.id)) this.#record(record);
+    this.#checkBudgetWarning();
   }
 
   #scoreContext(): ScoreContext {
@@ -1920,6 +2085,8 @@ export class ContextGuard {
     this.#reserve = reserve > 0 && reserve < maxTokens ? reserve : 0;
     this.#maxTokens = maxTokens - this.#reserve;
     if (state.options.sectionBudgets) this.#sectionBudgets = resolveSectionBudgets(state.options.sectionBudgets);
+    this.#utilizationWarningThreshold = state.options.utilizationWarningThreshold;
+    this.#budgetWarningActive = false;
     this.#streaming.clear();
     this.#maxItems = maxItems ?? Number.POSITIVE_INFINITY;
     this.#goal = state.options.goal;
@@ -1949,6 +2116,9 @@ export class ContextGuard {
         ...(this.#protectSystem ? { protectSystem: true } : {}),
         ...(this.#dedupe !== false ? { dedupe: { ...this.#dedupe } } : {}),
         ...(Object.keys(this.#kindBudgets).length > 0 ? { kindBudgets: { ...this.#kindBudgets } } : {}),
+        ...(this.#utilizationWarningThreshold !== undefined
+          ? { utilizationWarningThreshold: this.#utilizationWarningThreshold }
+          : {}),
       },
       clock: this.#clock,
       items: this.#items.map((item) => ({ ...item, meta: { ...item.meta } }) as ContextItem),

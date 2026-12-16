@@ -25,14 +25,14 @@ import { MODEL_PRESETS, BUDGET_PRESETS, parseTokenCount, resolveModelPreset } fr
 import { fitMessages, type ChatFormat } from "./messages.js";
 
 /** CLI version, matched to `package.json`. */
-export const CLI_VERSION = "0.5.0";
+export const CLI_VERSION = "0.6.0";
 
 /** CLI commands. `trim` is the default. */
-export type CliCommand = "trim" | "inspect" | "fit" | "bench" | "models" | "completion" | "doctor" | "help";
+export type CliCommand = "trim" | "inspect" | "fit" | "count" | "bench" | "models" | "completion" | "doctor" | "help";
 
 /** Commands accepted as the first positional argument. */
 export const CLI_COMMANDS: readonly CliCommand[] = Object.freeze([
-  "trim", "inspect", "fit", "bench", "models", "completion", "doctor", "help",
+  "trim", "inspect", "fit", "count", "bench", "models", "completion", "doctor", "help",
 ]);
 
 /** Exit codes used by the CLI. */
@@ -99,6 +99,8 @@ export interface CliOptions {
   keepLast?: number;
   /** `fit`: protect the first user message. */
   keepFirstUser?: boolean;
+  /** `fit`: truncate individual tool results to at most this many tokens. */
+  maxToolResultTokens?: number;
   /** `fit`: print the full result instead of the fitted messages. */
   report?: boolean;
   /** `bench`: items per run. */
@@ -130,7 +132,8 @@ const USAGE = `fcg ${CLI_VERSION} - budget-bounded context for AI coding agents
 Usage
   fcg [trim] [options] [file]     Trim a transcript to a budget (default)
   fcg inspect [options] [file]    Show what a trim would keep and drop, and why
-  fcg fit [options] [file]        Fit an OpenAI/Anthropic message array (JSON in, JSON out)
+  fcg fit [options] [file]        Fit an OpenAI/Anthropic/Gemini message array (JSON in, JSON out)
+  fcg count [options] [file]      Count tokens in a file or stdin
   fcg bench [--items n]           Measure add/export/fit speed on this machine
   fcg models                      List model presets and budget shorthands
   fcg completion <bash|zsh|fish>  Print a shell completion script
@@ -238,25 +241,43 @@ ${COMMON_OPTIONS}`,
 Usage
   fcg fit [options] [file]
 
-Reads a JSON array of OpenAI Chat Completions or Anthropic Messages messages
-(or a request object with "messages", and "system" for Anthropic) and prints
-the same JSON with the messages that do not fit removed. Messages are never
-rewritten. A tool call and its results stay or go together. System messages
-and the last message group are always kept.
+Reads a JSON array of OpenAI Chat Completions, Anthropic Messages, or Gemini
+contents (or a request object with "messages"/"system", or "contents"/
+"systemInstruction" for Gemini) and prints the same JSON with the messages
+that do not fit removed. A tool call and its results stay or go together.
+System messages and the last message group are always kept.
 
 Options
       --budget <n>, --tokens <n>   Context window (default: the --model preset, else 4000)
-      --model <name>               Preset (gpt-4o, claude-sonnet-4, ...) or family
+      --model <name>               Preset (gpt-4o, claude-sonnet-4, gemini-2.5-pro, ...) or family
       --max-output <n>             Tokens reserved for the response
-      --chat <fmt>                 openai | anthropic | auto  (default: auto)
+      --chat <fmt>                 openai | anthropic | gemini | auto  (default: auto)
       --keep-last <n>              Always keep the last n groups (default: 1)
       --keep-first-user            Always keep the first user message
+      --max-tool-tokens <n>        Truncate oversized tool results to n tokens
   -s, --strategy <name>            Scoring strategy (default: recency-role)
       --goal <text>                Goal for relevance/importance strategies
       --report                     Print { messages, dropped, tokens, ... }
       --explain                    Token accounting on stderr
       --strict                     Exit 3 when kept messages exceed the budget
       --pretty                     Indent JSON
+`,
+  count: `fcg count - count estimated tokens in a file or stdin
+
+Usage
+  fcg count [options] [file]
+
+Estimates tokens for raw text, source files, or transcripts using the built-in
+lexical estimator. When --budget or a --model preset is given, also reports
+budget utilization and exits 3 with --strict on overflow.
+
+Options
+      --model <name>               Preset (gpt-4o, claude-sonnet-4, ...) or family
+      --budget <n>, --tokens <n>   Optional token budget for utilization check
+      --max-output <n>             Reserve n tokens for the response
+      --json                       Print JSON metrics
+      --pretty                     Indent JSON
+      --strict                     Exit 3 when the token count exceeds the budget
 `,
   bench: `fcg bench - measure speed on this machine
 
@@ -292,7 +313,7 @@ token estimator self-test. Exits 1 when a check fails.
   help: `fcg help - show help
 
 Usage
-  fcg help [trim | inspect | fit | bench | models | completion | doctor]
+  fcg help [trim | inspect | fit | count | bench | models | completion | doctor]
 `,
 });
 
@@ -311,7 +332,7 @@ const VALUE_FLAGS: ReadonlySet<string> = new Set([
   "-i", "--input", "-c", "--config", "-f", "--format", "-s", "--strategy", "--tokens", "--max-items",
   "--max-item-tokens", "--kind-budget", "--offload", "--pin", "--pin-symbol", "--term", "--pin-priority",
   "--goal", "--model", "-o", "--out", "--save", "--load", "--budget", "--max-output", "--reserve", "--chat",
-  "--keep-last", "--items",
+  "--keep-last", "--max-tool-tokens", "--items",
 ]);
 
 /** Split `--flag=value` into two arguments for flags that take a value. */
@@ -564,8 +585,8 @@ export function parseArgs(argv: readonly string[], base: Partial<CliOptions> = {
       }
       case "--chat": {
         const value = needValue(args, i, arg);
-        if (value !== "openai" && value !== "anthropic" && value !== "auto") {
-          throw new CliUsageError(`Unknown chat format "${value}". Use openai, anthropic or auto.`);
+        if (value !== "openai" && value !== "anthropic" && value !== "gemini" && value !== "auto") {
+          throw new CliUsageError(`Unknown chat format "${value}". Use openai, anthropic, gemini or auto.`);
         }
         options.chat = value;
         i += 1;
@@ -581,6 +602,10 @@ export function parseArgs(argv: readonly string[], base: Partial<CliOptions> = {
       }
       case "--keep-first-user":
         options.keepFirstUser = true;
+        break;
+      case "--max-tool-tokens":
+        options.maxToolResultTokens = parseBudget(needValue(args, i, arg), arg);
+        i += 1;
         break;
       case "--report":
         options.report = true;
@@ -924,17 +949,28 @@ function runFit(text: string, options: CliOptions): number {
     throw new CliUsageError(`fit expects JSON input (${error instanceof Error ? error.message : String(error)}).`);
   }
   const request = typeof parsed === "object" && parsed !== null && !Array.isArray(parsed) ? (parsed as Record<string, unknown>) : undefined;
-  const messages = Array.isArray(parsed) ? parsed : request && Array.isArray(request.messages) ? request.messages : undefined;
-  if (!messages) throw new CliUsageError('fit expects a JSON array of messages or an object with "messages".');
+  const isGeminiRequest = Boolean(request && Array.isArray(request.contents));
+  const messages = Array.isArray(parsed)
+    ? parsed
+    : request && Array.isArray(request.messages)
+      ? request.messages
+      : isGeminiRequest
+        ? (request!.contents as unknown[])
+        : undefined;
+  if (!messages) throw new CliUsageError('fit expects a JSON array of messages or an object with "messages" or "contents".');
   const budget = budgetSettings(options);
+  const systemValue = request
+    ? (isGeminiRequest ? request.systemInstruction : request.system)
+    : undefined;
   const result = fitMessages(messages as unknown[], {
     maxTokens: budget.maxTokens ?? 4000,
     ...(budget.maxOutputTokens !== undefined ? { maxOutputTokens: budget.maxOutputTokens } : {}),
     ...(options.model ? { model: options.model } : {}),
-    ...(options.chat ? { format: options.chat } : {}),
-    ...(request && request.system !== undefined ? { system: request.system } : {}),
+    ...(options.chat ? { format: options.chat } : isGeminiRequest ? { format: "gemini" } : {}),
+    ...(systemValue !== undefined ? { system: systemValue } : {}),
     ...(options.keepLast !== undefined ? { keepLast: options.keepLast } : {}),
     ...(options.keepFirstUser ? { keepFirstUser: true } : {}),
+    ...(options.maxToolResultTokens !== undefined ? { maxToolResultTokens: options.maxToolResultTokens } : {}),
     ...(options.strategy ? { strategy: options.strategy } : {}),
     ...(options.goal !== undefined ? { goal: options.goal } : {}),
     ...(options.pins.length + options.pinSymbols.length + options.terms.length > 0
@@ -944,7 +980,7 @@ function runFit(text: string, options: CliOptions): number {
   const output = options.report
     ? result
     : request
-      ? { ...request, messages: result.messages }
+      ? (isGeminiRequest ? { ...request, contents: result.messages } : { ...request, messages: result.messages })
       : result.messages;
   process.stdout.write(`${JSON.stringify(output, null, options.pretty ? 2 : 0)}\n`);
   for (const warning of result.warnings) process.stderr.write(`fcg: warning: ${warning}\n`);
@@ -958,6 +994,55 @@ function runFit(text: string, options: CliOptions): number {
     );
   }
   return result.tokens.overflow > 0 && options.strict ? EXIT_CODES.overflow : EXIT_CODES.ok;
+}
+
+/** `fcg count`: estimate tokens for a file or stdin. */
+function runCount(text: string, options: CliOptions): number {
+  const family = options.model ?? "generic";
+  const estimator = createHeuristicEstimator({ model: family });
+  const tokens = estimator.count(text);
+  const chars = text.length;
+  const bytes = Buffer.byteLength(text, "utf8");
+  const lines = text.length === 0 ? 0 : text.split(/\r?\n/).length;
+  const budgetInfo = budgetSettings(options);
+  const inputBudget = budgetInfo.maxTokens !== undefined
+    ? budgetInfo.maxTokens - (budgetInfo.maxOutputTokens ?? 0)
+    : undefined;
+  const overflow = inputBudget !== undefined ? Math.max(0, tokens - inputBudget) : 0;
+  const utilization = inputBudget !== undefined && inputBudget > 0 ? tokens / inputBudget : undefined;
+
+  if (options.out === "json") {
+    const payload = {
+      format: "count",
+      tokens,
+      chars,
+      lines,
+      bytes,
+      model: options.modelPreset ?? family,
+      estimator: estimator.name,
+      ...(inputBudget !== undefined
+        ? {
+            budget: inputBudget,
+            reserved: budgetInfo.maxOutputTokens ?? 0,
+            remaining: Math.max(0, inputBudget - tokens),
+            utilization,
+            overflow,
+          }
+        : {}),
+    };
+    process.stdout.write(`${JSON.stringify(payload, null, options.pretty ? 2 : 0)}\n`);
+  } else {
+    let summary = `${tokens} tokens (${lines} lines, ${chars} chars, ${estimator.name})`;
+    if (inputBudget !== undefined && utilization !== undefined) {
+      summary += ` — ${(utilization * 100).toFixed(1)}% of ${inputBudget} budget`;
+    }
+    process.stdout.write(`${summary}\n`);
+  }
+  if (overflow > 0 && options.strict) {
+    process.stderr.write(`fcg: input exceeds the budget by ${overflow} tokens (--strict)\n`);
+    return EXIT_CODES.overflow;
+  }
+  return EXIT_CODES.ok;
 }
 
 /** `fcg bench`: quick, dependency-free timings on synthetic data. */
@@ -1030,7 +1115,7 @@ const FLAG_NAMES = [
   "--input", "--format", "--strategy", "--tokens", "--budget", "--max-output", "--reserve", "--max-items", "--max-item-tokens",
   "--kind-budget", "--offload", "--replace-files", "--dedupe", "--protect-system", "--pin", "--pin-symbol", "--term",
   "--pin-priority", "--goal", "--model", "--out", "--json", "--pretty", "--explain", "--strict", "--save", "--load",
-  "--config", "--no-config", "--chat", "--keep-last", "--keep-first-user", "--report", "--items", "--help", "--version",
+  "--config", "--no-config", "--chat", "--keep-last", "--keep-first-user", "--max-tool-tokens", "--report", "--items", "--help", "--version",
 ];
 const STRATEGY_NAMES = ["recency-role", "importance", "semantic", "composite", "priority", "ttl", "relevance"];
 
@@ -1051,7 +1136,7 @@ _fcg() {
     -s|--strategy) COMPREPLY=( $(compgen -W "${strategies}" -- "$cur") ); return ;;
     --model) COMPREPLY=( $(compgen -W "${models}" -- "$cur") ); return ;;
     --budget|--tokens) COMPREPLY=( $(compgen -W "${budgets}" -- "$cur") ); return ;;
-    --chat) COMPREPLY=( $(compgen -W "openai anthropic auto" -- "$cur") ); return ;;
+    --chat) COMPREPLY=( $(compgen -W "openai anthropic gemini auto" -- "$cur") ); return ;;
     -o|--out) COMPREPLY=( $(compgen -W "json text" -- "$cur") ); return ;;
     -f|--format) COMPREPLY=( $(compgen -W "json jsonl auto device" -- "$cur") ); return ;;
     completion) COMPREPLY=( $(compgen -W "bash zsh fish" -- "$cur") ); return ;;
@@ -1074,7 +1159,7 @@ _fcg() {
     -s|--strategy) compadd ${strategies}; return ;;
     --model) compadd ${models}; return ;;
     --budget|--tokens) compadd ${budgets}; return ;;
-    --chat) compadd openai anthropic auto; return ;;
+    --chat) compadd openai anthropic gemini auto; return ;;
     -o|--out) compadd json text; return ;;
     completion) compadd bash zsh fish; return ;;
   esac
@@ -1092,7 +1177,7 @@ compdef _fcg fcg
     `complete -c fcg -l strategy -s s -x -a "${strategies}"`,
     `complete -c fcg -l model -x -a "${models}"`,
     `complete -c fcg -l budget -x -a "${budgets}"`,
-    `complete -c fcg -l chat -x -a "openai anthropic auto"`,
+    `complete -c fcg -l chat -x -a "openai anthropic gemini auto"`,
     `complete -c fcg -n "__fish_seen_subcommand_from completion" -x -a "bash zsh fish"`,
   ];
   return `${lines.join("\n")}\n`;
@@ -1190,6 +1275,7 @@ export async function run(argv: readonly string[]): Promise<number> {
     }
 
     const text = await readInput(options);
+    if (options.command === "count") return runCount(text, options);
     if (options.command === "fit") return runFit(text, options);
     const guard = await buildGuard(options, text);
     if (options.command === "inspect") return runInspect(guard, options);
@@ -1228,7 +1314,8 @@ function isEntryPoint(): boolean {
   if (!entry) return false;
   try {
     const self = realpathSync(fileURLToPath(import.meta.url));
-    return realpathSync(entry) === self;
+    const target = realpathSync(entry);
+    return process.platform === "win32" ? target.toLowerCase() === self.toLowerCase() : target === self;
   } catch {
     return false;
   }

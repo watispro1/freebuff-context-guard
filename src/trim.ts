@@ -189,6 +189,26 @@ export function planTrim(input: TrimInput): TrimPlan {
     return { keptIds: new KeptIds(items, new Set()), droppedItems: [], dropped: [] };
   }
 
+  const hasGroups = items.some((item) => item.group !== undefined);
+  const groupsByName = new Map<string, ContextItem[]>();
+  const protectedGroups = new Set<string>();
+  if (hasGroups) {
+    for (const item of items) {
+      if (item.group === undefined) continue;
+      let bucket = groupsByName.get(item.group);
+      if (!bucket) {
+        bucket = [];
+        groupsByName.set(item.group, bucket);
+      }
+      bucket.push(item);
+      if (isProtected(item)) protectedGroups.add(item.group);
+    }
+  }
+  const membersOf = (item: ContextItem): readonly ContextItem[] =>
+    hasGroups && item.group !== undefined ? (groupsByName.get(item.group) ?? [item]) : [item];
+  const isUnitProtected = (item: ContextItem): boolean =>
+    isProtected(item) || (hasGroups && item.group !== undefined && protectedGroups.has(item.group));
+
   // Explanations are memoized by item identity; every item is scored at
   // most once per plan.
   const explanations = new Map<ContextItem, ScoreExplanation>();
@@ -231,7 +251,8 @@ export function planTrim(input: TrimInput): TrimPlan {
     }
   }
 
-  const drop = (item: ContextItem, reason: EvictionReason, detail?: string): void => {
+  const dropOne = (item: ContextItem, reason: EvictionReason, detail?: string): void => {
+    if (!kept.has(item)) return;
     const explanation = explain(item);
     kept.delete(item);
     usedTokens -= item.tokens;
@@ -253,6 +274,24 @@ export function planTrim(input: TrimInput): TrimPlan {
       ...(detail !== undefined ? { detail } : {}),
     });
   };
+
+  const drop = (item: ContextItem, reason: EvictionReason, detail?: string): ContextItem[] => {
+    if (!hasGroups || item.group === undefined) {
+      if (!kept.has(item)) return [];
+      dropOne(item, reason, detail);
+      return [item];
+    }
+    const members = membersOf(item).filter((member) => kept.has(member));
+    for (const member of members) {
+      const memberDetail = member === item
+        ? detail
+        : detail !== undefined
+          ? `${detail} (group "${item.group}")`
+          : `evicted with group "${item.group}"`;
+      dropOne(member, reason, memberDetail);
+    }
+    return members;
+  };
   // The score-only fast path pays off when few items go (the add path);
   // when a large share must go, every dropped item is explained anyway, so
   // ranking by explanation avoids scoring those items twice.
@@ -260,16 +299,36 @@ export function planTrim(input: TrimInput): TrimPlan {
   const overItems = items.length > 0 ? Math.max(0, items.length - maxItems) / items.length : 0;
   const heavy = Math.max(overTokens, overItems) >= 0.2;
   const scoreOf = heavy ? undefined : input.score;
+  const itemScore = (item: ContextItem): ScoreExplanation => {
+    const known = explanations.get(item);
+    return known ?? (scoreOf ? { total: scoreOf(item), parts: NO_PARTS } : explain(item));
+  };
   const keptCandidates = (filter?: (item: ContextItem) => boolean): Generator<Ranked> => {
     const entries: Ranked[] = [];
+    const seenGroups = hasGroups ? new Set<string>() : undefined;
     for (const item of items) {
-      if (kept.has(item) && !isProtected(item) && (!filter || filter(item))) {
-        const known = explanations.get(item);
-        entries.push({
-          item,
-          explanation: known ?? (scoreOf ? { total: scoreOf(item), parts: NO_PARTS } : explain(item)),
-        });
+      if (!kept.has(item) || isUnitProtected(item) || (filter && !filter(item))) continue;
+      if (seenGroups && item.group !== undefined) {
+        if (seenGroups.has(item.group)) continue;
+        seenGroups.add(item.group);
+        const members = membersOf(item).filter((member) => kept.has(member));
+        let maxPriority = Number.NEGATIVE_INFINITY;
+        let maxScore = Number.NEGATIVE_INFINITY;
+        let maxSeq = Number.NEGATIVE_INFINITY;
+        let minId = item.id;
+        for (const member of members) {
+          const priority = member.priority ?? 0;
+          if (priority > maxPriority) maxPriority = priority;
+          const total = itemScore(member).total;
+          if (total > maxScore) maxScore = total;
+          if (member.seq > maxSeq) maxSeq = member.seq;
+          if (member.id < minId) minId = member.id;
+        }
+        const rep = { ...item, id: minId, seq: maxSeq, priority: maxPriority } as ContextItem;
+        entries.push({ item: rep, explanation: { total: maxScore, parts: NO_PARTS } });
+        continue;
       }
+      entries.push({ item, explanation: itemScore(item) });
     }
     return worstFirst(entries, heavy);
   };
@@ -277,7 +336,7 @@ export function planTrim(input: TrimInput): TrimPlan {
   // 1. Expired.
   if (hasExpiry) {
     for (const item of items) {
-      if (item.expiresAt !== undefined && item.expiresAt <= input.now && !isProtected(item)) {
+      if (kept.has(item) && item.expiresAt !== undefined && item.expiresAt <= input.now && !isUnitProtected(item)) {
         drop(item, "expired", `expired ${Math.max(0, Math.round(input.now - item.expiresAt))}ms ago`);
       }
     }
@@ -302,27 +361,37 @@ export function planTrim(input: TrimInput): TrimPlan {
     }
   }
 
-  // 3. Items that can never fit.
+  // 3. Items (or atomic groups) that can never fit.
   if (usedTokens > maxTokens) {
     const protectedTokens = items.reduce(
-      (sum, item) => (kept.has(item) && isProtected(item) ? sum + item.tokens : sum),
+      (sum, item) => (kept.has(item) && isUnitProtected(item) ? sum + item.tokens : sum),
       0,
     );
     const room = Math.max(0, maxTokens - protectedTokens);
+    const checkedGroups = hasGroups ? new Set<string>() : undefined;
     for (const item of items) {
-      if (kept.has(item) && !isProtected(item) && item.tokens > room) {
+      if (!kept.has(item) || isUnitProtected(item)) continue;
+      if (checkedGroups && item.group !== undefined) {
+        if (checkedGroups.has(item.group)) continue;
+        checkedGroups.add(item.group);
+        const members = membersOf(item).filter((member) => kept.has(member));
+        const unitTokens = members.reduce((sum, member) => sum + member.tokens, 0);
+        if (unitTokens > room) {
+          drop(item, "token-budget", `group "${item.group}" needs ${unitTokens} tokens; only ${room} fit beside protected items`);
+        }
+      } else if (item.tokens > room) {
         drop(item, "token-budget", `needs ${item.tokens} tokens; only ${room} fit beside protected items`);
       }
     }
   }
 
   // 4. Global limits, worst first.
-  const globalDrops: ContextItem[] = [];
+  const globalDrops: ContextItem[][] = [];
   if (usedTokens > maxTokens || usedCount > maxItems) {
     for (const entry of keptCandidates()) {
       if (usedTokens <= maxTokens && usedCount <= maxItems) break;
-      drop(entry.item, usedTokens > maxTokens ? "token-budget" : "item-limit");
-      globalDrops.push(entry.item);
+      const unit = drop(entry.item, usedTokens > maxTokens ? "token-budget" : "item-limit");
+      if (unit.length > 0) globalDrops.push(unit);
     }
   }
 
@@ -331,24 +400,58 @@ export function planTrim(input: TrimInput): TrimPlan {
     const budgetFor = new Map(kindBudgets);
     const sectionBudgetFor = new Map(sectionBudgets);
     const restored = new Set<string>();
-    let smallest = Number.POSITIVE_INFINITY;
-    for (const item of globalDrops) if (item.tokens < smallest) smallest = item.tokens;
+    let smallestTokens = Number.POSITIVE_INFINITY;
+    let smallestCount = Number.POSITIVE_INFINITY;
+    for (const unit of globalDrops) {
+      let t = 0;
+      for (const member of unit) t += member.tokens;
+      if (t < smallestTokens) smallestTokens = t;
+      if (unit.length < smallestCount) smallestCount = unit.length;
+    }
     for (let i = globalDrops.length - 1; i >= 0; i -= 1) {
-      // Stop as soon as not even the smallest dropped item could come back.
-      if (usedTokens + smallest > maxTokens || usedCount >= maxItems) break;
-      const item = globalDrops[i]!;
-      if (usedTokens + item.tokens > maxTokens) continue;
-      const kindBudget = budgetFor.get(item.kind);
-      if (kindBudget !== undefined && (kindUsed.get(item.kind) ?? 0) + item.tokens > kindBudget) continue;
-      const sectionBudget = item.section !== undefined ? sectionBudgetFor.get(item.section) : undefined;
-      if (sectionBudget !== undefined && (sectionUsed.get(item.section!) ?? 0) + item.tokens > sectionBudget) continue;
-      restored.add(item.id);
-      kept.add(item);
-      usedTokens += item.tokens;
-      usedCount += 1;
-      if (kindUsed.has(item.kind)) kindUsed.set(item.kind, kindUsed.get(item.kind)! + item.tokens);
-      if (item.section !== undefined && sectionUsed.has(item.section)) {
-        sectionUsed.set(item.section, sectionUsed.get(item.section)! + item.tokens);
+      // Stop as soon as not even the smallest dropped unit could come back.
+      if (usedTokens + smallestTokens > maxTokens || usedCount + smallestCount > maxItems) break;
+      const unit = globalDrops[i]!;
+      let unitTokens = 0;
+      for (const member of unit) unitTokens += member.tokens;
+      if (usedTokens + unitTokens > maxTokens || usedCount + unit.length > maxItems) continue;
+      let fitsSubBudgets = true;
+      if (budgetFor.size > 0) {
+        const delta = new Map<ItemKind, number>();
+        for (const member of unit) {
+          if (budgetFor.has(member.kind)) delta.set(member.kind, (delta.get(member.kind) ?? 0) + member.tokens);
+        }
+        for (const [kind, add] of delta) {
+          if ((kindUsed.get(kind) ?? 0) + add > budgetFor.get(kind)!) {
+            fitsSubBudgets = false;
+            break;
+          }
+        }
+      }
+      if (fitsSubBudgets && sectionBudgetFor.size > 0) {
+        const delta = new Map<string, number>();
+        for (const member of unit) {
+          if (member.section !== undefined && sectionBudgetFor.has(member.section)) {
+            delta.set(member.section, (delta.get(member.section) ?? 0) + member.tokens);
+          }
+        }
+        for (const [section, add] of delta) {
+          if ((sectionUsed.get(section) ?? 0) + add > sectionBudgetFor.get(section)!) {
+            fitsSubBudgets = false;
+            break;
+          }
+        }
+      }
+      if (!fitsSubBudgets) continue;
+      for (const member of unit) {
+        restored.add(member.id);
+        kept.add(member);
+        usedTokens += member.tokens;
+        usedCount += 1;
+        if (kindUsed.has(member.kind)) kindUsed.set(member.kind, kindUsed.get(member.kind)! + member.tokens);
+        if (member.section !== undefined && sectionUsed.has(member.section)) {
+          sectionUsed.set(member.section, sectionUsed.get(member.section)! + member.tokens);
+        }
       }
     }
     if (restored.size > 0) {

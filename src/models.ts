@@ -42,25 +42,45 @@ export const MODEL_PRESETS: Readonly<Record<string, ModelPreset>> = Object.freez
   "gpt-5": preset(400_000, 128_000, "gpt"),
   "gpt-5-mini": preset(400_000, 128_000, "gpt"),
   "gpt-5-nano": preset(400_000, 128_000, "gpt"),
+  "gpt-5-pro": preset(400_000, 128_000, "gpt"),
+  "gpt-5.1": preset(400_000, 128_000, "gpt"),
+  "gpt-5.2": preset(400_000, 128_000, "gpt"),
   o3: preset(200_000, 100_000, "gpt"),
   "o3-mini": preset(200_000, 100_000, "gpt"),
   "o4-mini": preset(200_000, 100_000, "gpt"),
+  "claude-opus-4-6": preset(1_000_000, 128_000, "claude"),
+  "claude-sonnet-4-6": preset(1_000_000, 64_000, "claude"),
+  "claude-opus-4-5": preset(200_000, 64_000, "claude"),
+  "claude-sonnet-4-5": preset(200_000, 64_000, "claude"),
+  "claude-haiku-4-5": preset(200_000, 64_000, "claude"),
+  "claude-opus-4-1": preset(200_000, 32_000, "claude"),
   "claude-opus-4": preset(200_000, 32_000, "claude"),
   "claude-sonnet-4": preset(200_000, 64_000, "claude"),
   "claude-haiku-4": preset(200_000, 64_000, "claude"),
   "claude-3-7-sonnet": preset(200_000, 64_000, "claude"),
   "claude-3-5-sonnet": preset(200_000, 8_192, "claude"),
   "claude-3-5-haiku": preset(200_000, 8_192, "claude"),
+  "gemini-3-pro": preset(1_048_576, 65_536, "gemini"),
+  "gemini-3-flash": preset(1_048_576, 65_536, "gemini"),
   "gemini-2.5-pro": preset(1_048_576, 65_536, "gemini"),
   "gemini-2.5-flash": preset(1_048_576, 65_536, "gemini"),
+  "gemini-2.5-flash-lite": preset(1_048_576, 65_536, "gemini"),
   "gemini-2.0-flash": preset(1_048_576, 8_192, "gemini"),
   "gemini-1.5-pro": preset(2_097_152, 8_192, "gemini"),
   "deepseek-chat": preset(128_000, 8_192, "deepseek"),
   "deepseek-reasoner": preset(128_000, 32_768, "deepseek"),
+  "deepseek-v3": preset(128_000, 8_192, "deepseek"),
+  "deepseek-r1": preset(128_000, 64_000, "deepseek"),
+  "llama-4-scout": preset(10_000_000, 16_384, "llama"),
+  "llama-4-maverick": preset(1_048_576, 16_384, "llama"),
   "llama-3.1": preset(131_072, 4_096, "llama"),
   "llama-3.3": preset(131_072, 4_096, "llama"),
   "mistral-large": preset(131_072, 4_096, "mistral"),
+  "mistral-medium": preset(131_072, 8_192, "mistral"),
   codestral: preset(256_000, 4_096, "mistral"),
+  devstral: preset(131_072, 8_192, "mistral"),
+  "qwen3-coder": preset(262_144, 65_536, "qwen"),
+  qwen3: preset(131_072, 32_768, "qwen"),
   "qwen2.5-coder": preset(32_768, 8_192, "qwen"),
 });
 
@@ -80,27 +100,33 @@ export const BUDGET_PRESETS: Readonly<Record<string, number>> = Object.freeze({
  * Find the preset for a model id: exact match first, then the longest known
  * prefix. Case-insensitive; a provider prefix such as `openai/` or
  * `anthropic/` is ignored, and dots and dashes in Claude version numbers are
- * treated alike (`claude-sonnet-4.5` → `claude-sonnet-4`).
+ * treated alike (`claude-sonnet-4.5` → `claude-sonnet-4-5`).
  *
  * @param model - Model id, for example `gpt-4o-2024-08-06`.
+ * @param customPresets - Optional caller-supplied presets merged on top of {@link MODEL_PRESETS}.
  * @returns The preset, or `undefined` when no entry matches.
  */
-export function resolveModelPreset(model: string): ResolvedModelPreset | undefined {
+export function resolveModelPreset(
+  model: string,
+  customPresets?: Readonly<Record<string, ModelPreset>>,
+): ResolvedModelPreset | undefined {
   if (typeof model !== "string") return undefined;
   let id = model.trim().toLowerCase();
   const slash = id.lastIndexOf("/");
   if (slash !== -1) id = id.slice(slash + 1);
   if (id.length === 0) return undefined;
+  const table: Readonly<Record<string, ModelPreset>> = customPresets ? { ...MODEL_PRESETS, ...customPresets } : MODEL_PRESETS;
   const candidates = [id, id.replace(/(claude-[a-z]+-\d)\.(\d)/, "$1-$2")];
   let best: string | undefined;
   for (const candidate of candidates) {
-    for (const name of Object.keys(MODEL_PRESETS)) {
+    for (const rawName of Object.keys(table)) {
+      const name = rawName.toLowerCase();
       const matches = candidate === name || candidate.startsWith(`${name}-`) || candidate.startsWith(`${name}:`) || candidate.startsWith(`${name}@`);
-      if (matches && (best === undefined || name.length > best.length)) best = name;
+      if (matches && (best === undefined || name.length > best.length)) best = rawName;
     }
   }
   if (best === undefined) return undefined;
-  return { name: best, ...MODEL_PRESETS[best]! };
+  return { name: best, ...table[best]! };
 }
 
 /**

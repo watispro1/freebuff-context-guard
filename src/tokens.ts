@@ -529,6 +529,19 @@ export function estimateItemTokens(estimator: TokenEstimator, item: ContextItem)
 /** Marker inserted where content was cut. */
 export const TRUNCATION_MARKER = "\n… [truncated] …\n";
 
+/** Where {@link truncateContent} keeps text when cutting to a token limit. */
+export type TruncateMode = "head-tail" | "head" | "tail";
+
+/** Options for {@link truncateContent}. */
+export interface TruncateOptions {
+  /** Which part of the content to keep. Default `"head-tail"`. */
+  mode?: TruncateMode;
+  /** Snap cut points to newline boundaries when a line break is nearby. Default `false`. */
+  snapToLine?: boolean;
+  /** Custom marker inserted at the cut point. Default {@link TRUNCATION_MARKER}. */
+  marker?: string;
+}
+
 /** Result of {@link truncateContent}. */
 export interface TruncateResult {
   /** Content after truncation, unchanged when it fits. */
@@ -539,38 +552,83 @@ export interface TruncateResult {
   readonly truncated: boolean;
 }
 
+function isHighSurrogate(code: number): boolean {
+  return code >= 0xd800 && code <= 0xdbff;
+}
+
+/** Slice `[0, end)` without splitting a UTF-16 surrogate pair. */
+function safeHead(text: string, end: number, snapToLine: boolean): string {
+  let limit = Math.max(0, Math.min(end, text.length));
+  if (limit > 0 && limit < text.length && isHighSurrogate(text.charCodeAt(limit - 1)) && isLowSurrogate(text.charCodeAt(limit))) {
+    limit -= 1;
+  }
+  if (snapToLine && limit > 0 && limit < text.length) {
+    const nl = text.lastIndexOf("\n", limit - 1);
+    if (nl >= Math.floor(limit / 2)) limit = nl;
+  }
+  return text.slice(0, limit);
+}
+
+/** Slice `[text.length - count, text.length)` without splitting a UTF-16 surrogate pair. */
+function safeTail(text: string, count: number, snapToLine: boolean): string {
+  let start = Math.max(0, Math.min(text.length - count, text.length));
+  if (start > 0 && start < text.length && isHighSurrogate(text.charCodeAt(start - 1)) && isLowSurrogate(text.charCodeAt(start))) {
+    start += 1;
+  }
+  if (snapToLine && start > 0 && start < text.length) {
+    const nl = text.indexOf("\n", start);
+    if (nl !== -1 && nl <= start + Math.floor(count / 2)) start = nl + 1;
+  }
+  return text.slice(start);
+}
+
 /**
- * Cut content down to a token limit, keeping the head and the tail.
+ * Cut content down to a token limit, keeping the head and tail (default),
+ * head only, or tail only.
  *
- * The middle is replaced with {@link TRUNCATION_MARKER}. The function uses a
- * binary search over the kept character count, so it stays cheap for large
- * tool outputs. When the limit is smaller than the marker, only the head is
- * kept and no marker is added.
- *
- * The search is binary because the token estimate is monotonic: more kept
- * characters never mean fewer tokens.
+ * Cuts never split UTF-16 surrogate pairs (emoji and astral characters). The
+ * function uses a binary search over the kept character count, so it stays
+ * cheap for large tool outputs. When the limit is smaller than the marker,
+ * no marker is added.
  *
  * @param content - Text to cut.
  * @param estimator - Token counter.
  * @param maxTokens - Maximum content tokens. `Infinity` disables the cut.
+ * @param options - Optional truncation mode, line-boundary snapping, and marker.
  */
 export function truncateContent(
   content: string,
   estimator: TokenEstimator,
   maxTokens: number,
+  options: TruncateOptions = {},
 ): TruncateResult {
   const originalTokens = estimator.count(content);
   if (!Number.isFinite(maxTokens) || maxTokens <= 0 || originalTokens <= maxTokens) {
     return { content, originalTokens, truncated: false };
   }
 
-  // Without room for the marker, the head alone is kept.
-  const useMarker = estimator.count(TRUNCATION_MARKER) < maxTokens;
+  const mode = options.mode ?? "head-tail";
+  if (mode !== "head-tail" && mode !== "head" && mode !== "tail") {
+    throw new InvalidItemError(`Unknown truncate mode "${String(mode)}". Use head-tail, head or tail.`);
+  }
+  const snap = options.snapToLine === true;
+  const marker = options.marker ?? TRUNCATION_MARKER;
+
+  // Without room for the marker, omit it.
+  const useMarker = marker.length > 0 && estimator.count(marker) < maxTokens;
   const candidateFor = (keep: number): string => {
-    if (!useMarker) return content.slice(0, keep);
-    const head = Math.ceil(keep / 2);
-    const tail = keep - head;
-    return `${content.slice(0, head)}${TRUNCATION_MARKER}${content.slice(content.length - tail)}`;
+    if (mode === "head") {
+      const head = safeHead(content, keep, snap);
+      return useMarker ? `${head}${marker}` : head;
+    }
+    if (mode === "tail") {
+      const tail = safeTail(content, keep, snap);
+      return useMarker ? `${marker}${tail}` : tail;
+    }
+    if (!useMarker) return safeHead(content, keep, snap);
+    const headLen = Math.ceil(keep / 2);
+    const tailLen = keep - headLen;
+    return `${safeHead(content, headLen, snap)}${marker}${safeTail(content, tailLen, snap)}`;
   };
 
   let best = "";
