@@ -159,7 +159,7 @@ Options
   -i, --input <file>       Read the transcript from a file (default: stdin)
   -f, --format <fmt>       json | jsonl | auto | device  (default: auto)
   -s, --strategy <name>    recency-role | importance | semantic | composite |
-                           priority | ttl | relevance
+                           bm25 | priority | ttl | relevance
       --tokens <n>         Token budget               (default: 4000)
       --budget <n>         Same as --tokens; accepts 8000, 128k, 1m or a
                            preset name (4k 8k 16k 32k 64k 128k 200k 1m)
@@ -1032,7 +1032,7 @@ const FLAG_NAMES = [
   "--pin-priority", "--goal", "--model", "--out", "--json", "--pretty", "--explain", "--strict", "--save", "--load",
   "--config", "--no-config", "--chat", "--keep-last", "--keep-first-user", "--report", "--items", "--help", "--version",
 ];
-const STRATEGY_NAMES = ["recency-role", "importance", "semantic", "composite", "priority", "ttl", "relevance"];
+const STRATEGY_NAMES = ["recency-role", "importance", "semantic", "composite", "bm25", "priority", "ttl", "relevance"];
 
 /** Shell completion script for `fcg`. */
 export function completionScript(shell: string): string {

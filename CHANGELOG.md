@@ -4,6 +4,42 @@ All notable changes to this project are documented here. The format follows
 [Keep a Changelog](https://keepachangelog.com/en/1.1.0/), and this project uses
 [Semantic Versioning](https://semver.org/spec/v2.0.0.html).
 
+## [Unreleased]
+
+Additive features on a review branch; version stays `0.5.0`. Existing defaults,
+reports and state files behave as before.
+
+### Added
+
+- **Prompt-cache-aware eviction (`cachePrefix`).** `ContextGuard` accepts
+  `cachePrefix: true | CachePrefixOptions` with `mode` (`"protect"` or
+  `"penalize"`), `items`, `tokens`, `ratio` and `penalty`. In `protect` mode the
+  trim planner drops items outside the stable leading prefix first and prefix
+  items only when the budget still cannot be met; `penalize` scales prefix
+  scores by `penalty`. `ExportReport.cachePrefix` reports prefix items/tokens
+  before and after trimming plus `preservation` (the estimated share of the
+  prompt prefix cache that survives the export). The option is persisted by
+  `serialize()` and restored by `fromJSON()` / `fromState()`.
+- **`bm25` scoring strategy.** New `createBm25Strategy()` (`src/scoring/bm25.ts`)
+  scores items with Okapi BM25 over the current buffer's document frequencies,
+  normalized to `[0, 1]` and blended with recency. It uses `semanticTokens()`
+  so rare identifier parts get a high IDF, accepts `k1`, `b`, `query`,
+  `relevanceWeight`, `recencyWeight` and `halfLife`, is exported from the
+  package root, registered as the built-in name `bm25` (including the CLI
+  strategy list and completion) and explains parts `{ bm25, recency }`.
+- `ScoreContext.items` (optional): the guard supplies its held items so
+  corpus-aware strategies such as `bm25` can compute document frequencies.
+
+### Changed
+
+- **Indexed deduplication.** `ContextGuard` now keeps `Map<identityKey,
+  ContextItem[]>` buckets beside its id index, so `#mergeDuplicates()` reads
+  only candidates with the same identity key instead of scanning every held
+  item on each add. Bucket order preserves the old scan order, so exact and
+  near-duplicate matching, tie handling, inherited pin/priority and duplicate
+  counts are unchanged. Bulk writes (`#setItems`) still rebuild the index
+  lazily in one pass.
+
 ## [0.5.0] - 2026-12-13
 
 Minor release. Every 0.4.0 call keeps working and 0.4.0 state files load

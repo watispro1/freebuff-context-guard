@@ -353,6 +353,12 @@ export interface ScoreContext {
   readonly config: Readonly<Record<string, unknown>>;
   /** Wall-clock time of the scoring call (ms since the epoch), for TTL scoring. */
   readonly wallClock?: number;
+  /**
+   * Held items in the current buffer, supplied by the guard. Corpus-aware
+   * strategies such as `bm25` use it for document frequencies. Optional so
+   * direct strategy tests can omit it.
+   */
+  readonly items?: readonly ContextItem[];
 }
 
 /**
@@ -467,6 +473,25 @@ export interface SummaryRecord {
   readonly replacedTokens: number;
 }
 
+/**
+ * Prompt-cache preservation estimate in an {@link ExportReport}. Present
+ * only when the `cachePrefix` option is enabled.
+ */
+export interface CachePrefixReport {
+  /** Mode used: `protect` drops later items first; `penalize` lowers prefix scores. */
+  readonly mode: "protect" | "penalize";
+  /** Leading items in the stable prefix boundary before trimming. */
+  readonly prefixItems: number;
+  /** Estimated tokens in the stable prefix boundary before trimming. */
+  readonly prefixTokens: number;
+  /** Prefix items kept by this plan. */
+  readonly keptPrefixItems: number;
+  /** Estimated tokens of prefix items kept by this plan. */
+  readonly keptPrefixTokens: number;
+  /** `keptPrefixTokens / prefixTokens`, in `[0, 1]`. `1` when the prefix is empty. */
+  readonly preservation: number;
+}
+
 /** Token accounting in an {@link ExportReport}. */
 export interface TokenAccounting {
   /** Configured token budget. */
@@ -515,6 +540,8 @@ export interface ExportReport {
   readonly droppedByReason: Readonly<Record<EvictionReason, number>>;
   /** Non-fatal problems, for example a failed summarizer or embedder. */
   readonly warnings: readonly string[];
+  /** Estimated prompt-cache prefix preservation, when `cachePrefix` is enabled. */
+  readonly cachePrefix?: CachePrefixReport;
 }
 
 /** One per-item decision in a {@link BudgetPlan}. */
@@ -661,6 +688,48 @@ export interface ContextGuardOptions {
   summarizerTimeoutMs?: number;
   /** Number of eviction records kept by `evictionHistory()`. Default `200`. */
   historyLimit?: number;
+  /**
+   * Prompt-cache-aware eviction. Protects a stable prefix of leading items (or
+   * penalizes their score) so trimming drops from the tail and keeps the
+   * provider's prefix cache warm. `true` uses `{ mode: "protect", ratio: 0.5 }`.
+   * Default `false` (off).
+   */
+  cachePrefix?: boolean | CachePrefixOptions;
+}
+
+/** Options for prompt-cache-aware eviction (`cachePrefix`). */
+export interface CachePrefixOptions {
+  /**
+   * `protect` drops items outside the prefix first and prefix items only when
+   * the budget still cannot be met; `penalize` lowers prefix item scores.
+   * Default `protect`.
+   */
+  mode?: "protect" | "penalize";
+  /** Maximum number of leading held items in the stable prefix. */
+  items?: number;
+  /** Maximum estimated tokens of the leading stable prefix. */
+  tokens?: number;
+  /**
+   * Prefix size as a share of the input token budget, in `(0, 1]`. Used when
+   * `tokens` is omitted. Default `0.5` when `items` and `tokens` are absent.
+   */
+  ratio?: number;
+  /** Score multiplier for prefix items in `penalize` mode, in `[0, 1]`. Default `0.25`. */
+  penalty?: number;
+}
+
+/** Resolved `cachePrefix` options exposed by {@link ContextGuard.options}. */
+export interface ResolvedCachePrefixOptions {
+  /** Active mode. */
+  readonly mode: "protect" | "penalize";
+  /** Item cap for the prefix, or `null` for no item limit. */
+  readonly items: number | null;
+  /** Token cap for the prefix, or `null` when not set. */
+  readonly tokens: number | null;
+  /** Ratio of the input budget used when `tokens` is `null`. `0` means no token limit. */
+  readonly ratio: number;
+  /** Score multiplier for prefix items in `penalize` mode. */
+  readonly penalty: number;
 }
 
 /** Options for duplicate merging. */
@@ -717,6 +786,8 @@ export interface ResolvedContextGuardOptions {
   readonly inputBudget: number;
   /** True when a fallback summarizer is configured. */
   readonly hasFallbackSummarizer: boolean;
+  /** Resolved prompt-cache-prefix options, or `false` when disabled. */
+  readonly cachePrefix: false | Readonly<ResolvedCachePrefixOptions>;
 }
 
 /** Summary statistics from {@link ContextGuard.stats}. */

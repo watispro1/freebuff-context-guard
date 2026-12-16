@@ -10,6 +10,8 @@ import type {
   AddToolResultInput,
   BudgetDecision,
   BudgetPlan,
+  CachePrefixOptions,
+  CachePrefixReport,
   CompositeWeights,
   DedupeOptions,
   EvictionReason,
@@ -35,6 +37,7 @@ import type {
   PinOptions,
   PlanStepItem,
   PlanStepStatus,
+  ResolvedCachePrefixOptions,
   ResolvedContextGuardOptions,
   ScoreContext,
   ScoreExplanation,
@@ -114,6 +117,45 @@ function resolveDedupe(value: boolean | DedupeOptions | undefined): false | Requ
     throw new InvalidBudgetError(`dedupe.minLength must be a non-negative number, got ${String(options.minLength)}.`);
   }
   return { nearDuplicates: options.nearDuplicates !== false, threshold, minLength };
+}
+
+/** Validate and resolve the `cachePrefix` option. */
+function resolveCachePrefix(
+  value: boolean | CachePrefixOptions | undefined,
+): false | ResolvedCachePrefixOptions {
+  if (value === undefined || value === false) return false;
+  if (value !== true && (typeof value !== "object" || value === null)) {
+    throw new InvalidBudgetError("cachePrefix must be a boolean or an options object.");
+  }
+  const options: CachePrefixOptions = value === true ? {} : value;
+  const mode = options.mode ?? "protect";
+  if (mode !== "protect" && mode !== "penalize") {
+    throw new InvalidBudgetError(`cachePrefix.mode must be "protect" or "penalize", got "${String(options.mode)}".`);
+  }
+  let items: number | null = null;
+  if (options.items !== undefined) {
+    if (!Number.isInteger(options.items) || options.items < 1) {
+      throw new InvalidBudgetError(`cachePrefix.items must be a positive integer, got ${String(options.items)}.`);
+    }
+    items = options.items;
+  }
+  let tokens: number | null = null;
+  if (options.tokens !== undefined) {
+    if (!Number.isFinite(options.tokens) || options.tokens <= 0) {
+      throw new InvalidBudgetError(`cachePrefix.tokens must be a positive finite number, got ${String(options.tokens)}.`);
+    }
+    tokens = options.tokens;
+  }
+  let ratio = options.ratio;
+  if (ratio !== undefined && (!Number.isFinite(ratio) || ratio <= 0 || ratio > 1)) {
+    throw new InvalidBudgetError(`cachePrefix.ratio must be in (0, 1], got ${String(options.ratio)}.`);
+  }
+  if (ratio === undefined) ratio = items === null && tokens === null ? 0.5 : 0;
+  const penalty = options.penalty ?? 0.25;
+  if (!Number.isFinite(penalty) || penalty < 0 || penalty > 1) {
+    throw new InvalidBudgetError(`cachePrefix.penalty must be in [0, 1], got ${String(options.penalty)}.`);
+  }
+  return { mode, items, tokens, ratio, penalty };
 }
 
 /** Validate the `kindBudgets` option. */
@@ -227,6 +269,7 @@ export class ContextGuard {
   readonly #createdAt: string;
   readonly #protectSystem: boolean;
   readonly #dedupe: false | Required<DedupeOptions>;
+  readonly #cachePrefix: false | ResolvedCachePrefixOptions;
   readonly #kindBudgets: Partial<Record<ItemKind, number>>;
   readonly #wallClock: () => number;
   readonly #fallbackSummarizer: Summarizer | undefined;
@@ -247,7 +290,11 @@ export class ContextGuard {
    * bulk rewrites of `#items` drop it and the next lookup rebuilds it in one
    * pass, while pushes and removals keep it current in O(1).
    */
-  #index: { byId: Map<string, ContextItem>; expiring: number } | null = null;
+  #index: {
+    byId: Map<string, ContextItem>;
+    byKey: Map<string, ContextItem[]>;
+    expiring: number;
+  } | null = null;
   /** Offloaded items by id, oldest first (a Map keeps insertion order). */
   #offload = new Map<string, ContextItem>();
   #pending: EvictionRecord[] = [];
@@ -330,6 +377,7 @@ export class ContextGuard {
     this.#createdAt = new Date().toISOString();
     this.#protectSystem = options.protectSystem === true;
     this.#dedupe = resolveDedupe(options.dedupe);
+    this.#cachePrefix = resolveCachePrefix(options.cachePrefix);
     this.#kindBudgets = resolveKindBudgets(options.kindBudgets);
     this.#wallClock = options.clock ?? Date.now;
     this.#fallbackSummarizer = options.fallbackSummarizer;
@@ -460,6 +508,7 @@ export class ContextGuard {
       dedupe: this.#dedupe === false ? false : { ...this.#dedupe },
       kindBudgets: { ...this.#kindBudgets },
       hasFallbackSummarizer: this.#fallbackSummarizer !== undefined,
+      cachePrefix: this.#cachePrefix === false ? false : { ...this.#cachePrefix },
     };
   }
 
@@ -568,16 +617,52 @@ export class ContextGuard {
     );
   }
 
-  #ensureIndex(): { byId: Map<string, ContextItem>; expiring: number } {
+  #ensureIndex(): {
+    byId: Map<string, ContextItem>;
+    byKey: Map<string, ContextItem[]>;
+    expiring: number;
+  } {
     if (this.#index) return this.#index;
     const byId = new Map<string, ContextItem>();
+    const byKey = new Map<string, ContextItem[]>();
     let expiring = 0;
     for (const item of this.#items) {
       byId.set(item.id, item);
+      const key = identityKey(item);
+      const bucket = byKey.get(key);
+      if (bucket) bucket.push(item);
+      else byKey.set(key, [item]);
       if (item.expiresAt !== undefined) expiring += 1;
     }
-    this.#index = { byId, expiring };
+    this.#index = { byId, byKey, expiring };
     return this.#index;
+  }
+
+  /** Add one held item to the live index, when built. */
+  #indexAdd(item: ContextItem): void {
+    const index = this.#index;
+    if (!index) return;
+    index.byId.set(item.id, item);
+    const key = identityKey(item);
+    const bucket = index.byKey.get(key);
+    if (bucket) bucket.push(item);
+    else index.byKey.set(key, [item]);
+    if (item.expiresAt !== undefined) index.expiring += 1;
+  }
+
+  /** Remove one held item from the live index, when built. */
+  #indexRemove(item: ContextItem): void {
+    const index = this.#index;
+    if (!index) return;
+    index.byId.delete(item.id);
+    const key = identityKey(item);
+    const bucket = index.byKey.get(key);
+    if (bucket) {
+      const position = bucket.indexOf(item);
+      if (position !== -1) bucket.splice(position, 1);
+      if (bucket.length === 0) index.byKey.delete(key);
+    }
+    if (item.expiresAt !== undefined) index.expiring -= 1;
   }
 
   /** Replace the held items wholesale and recompute the token total. */
@@ -593,22 +678,39 @@ export class ContextGuard {
   #pushItem(item: ContextItem): void {
     this.#items.push(item);
     this.#tokenTotal += item.tokens;
-    if (this.#index) {
-      this.#index.byId.set(item.id, item);
-      if (item.expiresAt !== undefined) this.#index.expiring += 1;
-    }
+    this.#indexAdd(item);
   }
 
   /** Swap a held item for an updated copy (same id), keeping the total current. */
   #replaceItem(previous: ContextItem, next: ContextItem): void {
-    const index = this.#items.indexOf(previous);
-    if (index === -1) return;
-    this.#items[index] = next;
+    const position = this.#items.indexOf(previous);
+    if (position === -1) return;
+    this.#items[position] = next;
     this.#tokenTotal += next.tokens - previous.tokens;
-    if (this.#index) {
-      this.#index.byId.set(next.id, next);
-      this.#index.expiring += (next.expiresAt !== undefined ? 1 : 0) - (previous.expiresAt !== undefined ? 1 : 0);
+    const index = this.#index;
+    if (!index) return;
+    index.byId.set(next.id, next);
+    index.expiring += (next.expiresAt !== undefined ? 1 : 0) - (previous.expiresAt !== undefined ? 1 : 0);
+    const oldKey = identityKey(previous);
+    const newKey = identityKey(next);
+    if (oldKey === newKey) {
+      const bucket = index.byKey.get(oldKey);
+      if (bucket) {
+        const bucketPosition = bucket.indexOf(previous);
+        if (bucketPosition === -1) bucket.push(next);
+        else bucket[bucketPosition] = next;
+      } else index.byKey.set(oldKey, [next]);
+      return;
     }
+    const oldBucket = index.byKey.get(oldKey);
+    if (oldBucket) {
+      const bucketPosition = oldBucket.indexOf(previous);
+      if (bucketPosition !== -1) oldBucket.splice(bucketPosition, 1);
+      if (oldBucket.length === 0) index.byKey.delete(oldKey);
+    }
+    const newBucket = index.byKey.get(newKey);
+    if (newBucket) newBucket.push(next);
+    else index.byKey.set(newKey, [next]);
   }
 
   /** Get one item by id. O(1). */
@@ -866,8 +968,12 @@ export class ContextGuard {
     const exact = normalizeForDedupe(incoming.content);
     const near = options.nearDuplicates && incoming.content.length >= options.minLength;
     const victims: { item: ContextItem; detail: string }[] = [];
-    for (const held of this.#items) {
-      if (held.id === incoming.id || held.kind !== incoming.kind || identityKey(held) !== key) continue;
+    // Only items with the same identity key can be duplicates. The bucket is
+    // in insertion order, so the scan order and every result stay identical
+    // to the old full-buffer scan, while the cost no longer scales with size.
+    const candidates = this.#ensureIndex().byKey.get(key) ?? [];
+    for (const held of candidates) {
+      if (held.id === incoming.id || held.kind !== incoming.kind) continue;
       if (incoming.kind === "image" && held.kind === "image" && held.detail !== incoming.detail) continue;
       if (normalizeForDedupe(held.content) === exact) {
         victims.push({ item: held, detail: `exact duplicate of ${incoming.id}` });
@@ -889,7 +995,14 @@ export class ContextGuard {
       count += 1 + (typeof victim.item.meta.duplicates === "number" ? victim.item.meta.duplicates : 0);
     }
     const ids = new Set(victims.map((victim) => victim.item.id));
-    this.#setItems(this.#items.filter((item) => !ids.has(item.id)));
+    const before = this.#items.length;
+    this.#items = this.#items.filter((item) => !ids.has(item.id));
+    if (this.#items.length !== before) {
+      let removedTokens = 0;
+      for (const victim of victims) removedTokens += victim.item.tokens;
+      this.#tokenTotal -= removedTokens;
+    }
+    for (const victim of victims) this.#indexRemove(victim.item);
     for (const victim of victims) {
       this.#pushOffload(victim.item);
       this.#record({
@@ -1080,16 +1193,13 @@ export class ContextGuard {
    * @returns `true` when an item was removed.
    */
   remove(id: string): boolean {
-    const index = this.#items.findIndex((item) => item.id === id);
-    if (index === -1) return false;
-    const [item] = this.#items.splice(index, 1);
+    const position = this.#items.findIndex((item) => item.id === id);
+    if (position === -1) return false;
+    const [item] = this.#items.splice(position, 1);
     if (item) {
       this.#streaming.delete(item.id);
       this.#tokenTotal -= item.tokens;
-      if (this.#index) {
-        this.#index.byId.delete(item.id);
-        if (item.expiresAt !== undefined) this.#index.expiring -= 1;
-      }
+      this.#indexRemove(item);
       this.#pushOffload(item);
       this.#record({
         id: item.id,
@@ -1384,7 +1494,7 @@ export class ContextGuard {
   exportWithReport(options: ExportOptions = {}): ExportReport {
     const trim = this.#trim("export");
     const items = this.#items.filter((item) => trim.keptIds.has(item.id));
-    const report = this.#buildReport(items, [...this.#pending, ...trim.dropped]);
+    const report = this.#buildReport(items, [...this.#pending, ...trim.dropped], undefined, trim.cachePrefix);
     if (options.consumeEvictions === true) this.#pending = [];
     return report;
   }
@@ -1521,12 +1631,13 @@ export class ContextGuard {
   async #compactAsyncUnlocked(): Promise<ExportReport> {
     await this.#prepare();
     const trim = this.#trim("compact");
+    let cachePrefix: CachePrefixReport | undefined = trim.cachePrefix;
     if (trim.droppedItems.length === 0) {
-      return this.#buildReport(this.#items, [...this.#pending]);
+      return this.#buildReport(this.#items, [...this.#pending], undefined, cachePrefix);
     }
     if (!this.#summarizer) {
       this.#applyDrops(trim.droppedItems, trim.dropped);
-      return this.#buildReport(this.#items, [...this.#pending]);
+      return this.#buildReport(this.#items, [...this.#pending], undefined, cachePrefix);
     }
 
     // Expired and duplicate items are dropped, never summarized.
@@ -1554,7 +1665,7 @@ export class ContextGuard {
     // items that are still held are dropped.
     if (!accepted) {
       this.#applyDrops(trim.droppedItems, trim.dropped);
-      return this.#buildReport(this.#items, [...this.#pending]);
+      return this.#buildReport(this.#items, [...this.#pending], undefined, cachePrefix);
     }
     const summarizedIds = new Set(summarizable.map((item) => item.id));
     const replaced = trim.dropped.map((record) =>
@@ -1589,7 +1700,8 @@ export class ContextGuard {
 
     // The summary is pinned, so it can push the buffer over budget. Trim again
     // and let other items go first.
-    this.#trimAndApply("compact");
+    const second = this.#trimAndApply("compact");
+    cachePrefix = second.cachePrefix ?? cachePrefix;
     if (this.#isOverBudget()) {
       const otherPins = this.#items.filter((item) => this.#isProtected(item) && item.id !== summaryItem.id);
       const otherPinTokens = otherPins.reduce((sum, item) => sum + item.tokens, 0);
@@ -1598,14 +1710,15 @@ export class ContextGuard {
       if (otherPinTokens <= this.#maxTokens && otherPins.length <= this.#maxItems) {
         const current = this.get(summaryItem.id);
         if (current) current.pinned = false;
-        this.#trimAndApply("compact");
+        const third = this.#trimAndApply("compact");
+        cachePrefix = third.cachePrefix ?? cachePrefix;
         if (!this.get(summaryItem.id)) {
           this.#warn("Summary was dropped because it did not fit the token budget.");
         }
       }
     }
     const keptSummary = this.get(summaryItem.id) ? record : undefined;
-    return this.#buildReport(this.#items, [...this.#pending], keptSummary);
+    return this.#buildReport(this.#items, [...this.#pending], keptSummary, cachePrefix);
   }
 
   /**
@@ -1667,9 +1780,10 @@ export class ContextGuard {
   }
 
   /** Trim, then remove the result from the buffer. */
-  #trimAndApply(origin: EvictionRecord["origin"]): void {
+  #trimAndApply(origin: EvictionRecord["origin"]): TrimResult {
     const trim = this.#trim(origin);
     this.#applyDrops(trim.droppedItems, trim.dropped);
+    return trim;
   }
 
   #insertSummary(content: string, pinned: boolean, meta: Record<string, unknown>): MessageItem {
@@ -1708,15 +1822,23 @@ export class ContextGuard {
     }
     if (ids.size === 0) return;
     // Keep the index current instead of dropping it, so the next add does
-    // not rebuild it from scratch.
+    // not rebuild it from scratch. Id buckets are updated in step with byId.
     const index = this.#index;
     this.#index = null;
     this.#setItems(this.#items.filter((item) => !ids.has(item.id)));
     if (index) {
       for (const id of ids) {
         const item = index.byId.get(id);
+        if (!item) continue;
         index.byId.delete(id);
-        if (item?.expiresAt !== undefined) index.expiring -= 1;
+        const key = identityKey(item);
+        const bucket = index.byKey.get(key);
+        if (bucket) {
+          const position = bucket.indexOf(item);
+          if (position !== -1) bucket.splice(position, 1);
+          if (bucket.length === 0) index.byKey.delete(key);
+        }
+        if (item.expiresAt !== undefined) index.expiring -= 1;
       }
       this.#index = index;
     }
@@ -1731,6 +1853,7 @@ export class ContextGuard {
       importance: this.#importance,
       config: this.#strategyOptions,
       wallClock: this.#wallClock(),
+      items: this.#items,
     };
   }
 
@@ -1789,8 +1912,38 @@ export class ContextGuard {
    * Compute the trimmed view. Pure: it never mutates items. See
    * {@link planTrim} for the passes.
    */
+  /** Longest leading run of held items inside the configured cache prefix. */
+  #prefixBoundary(): Set<ContextItem> | null {
+    const options = this.#cachePrefix;
+    if (options === false) return null;
+    const tokenLimit = options.tokens !== null
+      ? options.tokens
+      : options.ratio > 0
+        ? options.ratio * this.#maxTokens
+        : Number.POSITIVE_INFINITY;
+    const itemLimit = options.items ?? Number.POSITIVE_INFINITY;
+    const boundary = new Set<ContextItem>();
+    let tokens = 0;
+    let count = 0;
+    for (const item of this.#items) {
+      if (count >= itemLimit) break;
+      if (tokens + item.tokens > tokenLimit) break;
+      boundary.add(item);
+      tokens += item.tokens;
+      count += 1;
+    }
+    return boundary;
+  }
+
   #trim(origin: EvictionRecord["origin"]): TrimResult {
     const ctx = this.#scoreContext();
+    const options = this.#cachePrefix;
+    const boundary = this.#prefixBoundary();
+    const cachePrefix = options !== false && boundary ? {
+      isPrefix: (item: ContextItem) => boundary.has(item),
+      mode: options.mode,
+      penalty: options.penalty,
+    } : undefined;
     return planTrim({
       items: this.#items,
       totalTokens: this.#tokenTotal,
@@ -1803,6 +1956,7 @@ export class ContextGuard {
       explain: (item) => this.#explain(item, ctx),
       ...(this.#rankByScore() ? { score: (item: ContextItem) => this.#score(item, ctx) } : {}),
       origin,
+      ...(cachePrefix ? { cachePrefix } : {}),
     });
   }
 
@@ -1841,6 +1995,7 @@ export class ContextGuard {
     items: ContextItem[],
     dropped: EvictionRecord[],
     summary?: SummaryRecord,
+    cachePrefix?: CachePrefixReport,
   ): ExportReport {
     const used = items.reduce((sum, item) => sum + item.tokens, 0);
     const pinnedTokens = items.reduce((sum, item) => (item.pinned ? sum + item.tokens : sum), 0);
@@ -1871,6 +2026,7 @@ export class ContextGuard {
       ...(summary ? { summary } : {}),
       droppedByReason,
       warnings: this.#takeWarnings(),
+      ...(cachePrefix ? { cachePrefix } : {}),
     };
   }
 
@@ -1948,6 +2104,17 @@ export class ContextGuard {
         ...(Number.isFinite(this.#maxItemTokens) ? { maxItemTokens: this.#maxItemTokens } : {}),
         ...(this.#protectSystem ? { protectSystem: true } : {}),
         ...(this.#dedupe !== false ? { dedupe: { ...this.#dedupe } } : {}),
+        ...(this.#cachePrefix !== false
+          ? {
+              cachePrefix: {
+                mode: this.#cachePrefix.mode,
+                ...(this.#cachePrefix.items !== null ? { items: this.#cachePrefix.items } : {}),
+                ...(this.#cachePrefix.tokens !== null ? { tokens: this.#cachePrefix.tokens } : {}),
+                ...(this.#cachePrefix.ratio > 0 ? { ratio: this.#cachePrefix.ratio } : {}),
+                penalty: this.#cachePrefix.penalty,
+              },
+            }
+          : {}),
         ...(Object.keys(this.#kindBudgets).length > 0 ? { kindBudgets: { ...this.#kindBudgets } } : {}),
       },
       clock: this.#clock,
