@@ -35,7 +35,7 @@ jobs:
       - run: npm install --no-audit --no-fund
       - run: npm run docs
       - uses: actions/configure-pages@v5
-      - uses: actions/upload-pages-artifact@v3
+      - uses: actions/upload-pages-artifact@v4
         with:
           path: docs/api
 
