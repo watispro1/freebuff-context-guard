@@ -90,7 +90,8 @@ describe("fcg models, bench, completion and budget flags", () => {
     expect(preset).toMatchObject({ model: "gpt", modelPreset: "gpt-4o-mini", maxOutputTokens: 2000 });
     expect(parseArgs(["--model", "claude"]).modelPreset).toBeUndefined();
     expect(() => parseArgs(["--model", "nope"])).toThrow(CliUsageError);
-    expect(() => parseArgs(["--chat", "gemini"])).toThrow(CliUsageError);
+    expect(parseArgs(["--chat", "gemini"]).chat).toBe("gemini");
+    expect(() => parseArgs(["--chat", "unknown"])).toThrow(CliUsageError);
     expect(() => parseArgs(["--keep-last", "-1"])).toThrow(CliUsageError);
   });
 

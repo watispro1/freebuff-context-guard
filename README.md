@@ -10,11 +10,12 @@ hard token budget, drops the least useful items first (or summarizes them), neve
 splits a tool call from its result, never drops what you pinned, and tells you
 exactly what it dropped and why.
 
-- **Two ways in:** `fitMessages()` trims your own OpenAI or Anthropic message
-  array in one call; `ContextGuard` is a long-lived buffer with typed items,
-  priorities, TTLs, dedupe, sections and sub-budgets.
-- **Model presets:** `gpt-4o`, `claude-sonnet-4`, `gemini-2.5-pro` and 25 more
-  set the window, reserve room for the response and pick the token profile.
+- **Two ways in:** `fitMessages()` trims your own OpenAI, Anthropic, or Gemini
+  message array in one call (with optional `maxToolResultTokens` shrinking);
+  `ContextGuard` is a long-lived buffer with typed items, atomic `group`s,
+  priorities, TTLs, dedupe, sections, sub-budgets and watermark helpers.
+- **Model presets:** `gpt-5.2`, `claude-sonnet-4-6`, `gemini-3-pro` and 40+
+  more set the window, reserve room for the response and pick the token profile.
 - **Explainable:** `explain()`, eviction events and history, `stats()`, and a
   dry-run `fcg inspect`.
 - **No model needed** to count tokens (a monotonic lexical estimator), or plug in
@@ -76,10 +77,12 @@ const { messages, dropped, tokens, warnings } = fitMessages(history, {
 - System messages and the last turn are always kept; `keepLast`, `pin` and
   `priority` hooks protect more.
 - An assistant tool call and its results (OpenAI `tool_calls` + `tool`
-  messages, Anthropic `tool_use` + `tool_result`) are one unit: kept or dropped
-  together.
-- Anthropic: the top-level `system` prompt is counted, and the result never
-  starts with an assistant turn.
+  messages, Anthropic `tool_use` + `tool_result`, Gemini `functionCall` +
+  `functionResponse`) are one unit: kept or dropped together. Pass
+  `maxToolResultTokens` to shrink oversized tool outputs instead of dropping
+  the whole exchange.
+- Anthropic & Gemini: the top-level `system` / `systemInstruction` prompt is
+  counted, and the result never starts with an assistant/model turn.
 - `fitMessagesAsync(history, { summarizer })` replaces what it drops with one
   summary message that fits.
 
@@ -106,7 +109,8 @@ fcg completion zsh > ~/.zfunc/_fcg
 | Command | Does |
 | --- | --- |
 | `fcg [trim]` | Trim a transcript (JSON, JSONL or a device stream) to a budget. |
-| `fcg fit` | Trim an OpenAI/Anthropic message array; `--report`, `--keep-last`, `--keep-first-user`. |
+| `fcg fit` | Trim an OpenAI/Anthropic/Gemini message array; `--report`, `--keep-last`, `--keep-first-user`, `--max-tool-tokens`. |
+| `fcg count` | Count estimated tokens, lines, chars and budget utilization for a file or stdin. |
 | `fcg inspect` | Dry-run plan: keep/drop per item, reasons, by kind and by section. |
 | `fcg models` | List model presets and budget shorthands. |
 | `fcg bench` | Dependency-free timings. |
@@ -127,10 +131,10 @@ preset id (longest-prefix match, so `gpt-4o-2024-08-06` resolves to `gpt-4o`):
 
 | Family | Presets |
 | --- | --- |
-| OpenAI | `gpt-4o`, `gpt-4o-mini`, `gpt-4.1`(`-mini`, `-nano`), `gpt-5`(`-mini`, `-nano`), `o3`, `o3-mini`, `o4-mini` |
-| Anthropic | `claude-opus-4`, `claude-sonnet-4`, `claude-haiku-4`, `claude-3-7-sonnet`, `claude-3-5-sonnet`, `claude-3-5-haiku` |
-| Google | `gemini-2.5-pro`, `gemini-2.5-flash`, `gemini-2.0-flash`, `gemini-1.5-pro` |
-| Others | `deepseek-chat`, `deepseek-reasoner`, `llama-3.1`, `llama-3.3`, `mistral-large`, `codestral`, `qwen2.5-coder` |
+| OpenAI | `gpt-4o`, `gpt-4o-mini`, `gpt-4.1`(`-mini`, `-nano`), `gpt-5`(`-mini`, `-nano`, `-pro`), `gpt-5.1`, `gpt-5.2`, `o3`, `o3-mini`, `o4-mini` |
+| Anthropic | `claude-opus-4-6`, `claude-sonnet-4-6`, `claude-opus-4-5`, `claude-sonnet-4-5`, `claude-haiku-4-5`, `claude-opus-4-1`, `claude-opus-4`, `claude-sonnet-4`, `claude-haiku-4`, `claude-3-7-sonnet`, `claude-3-5-sonnet`, `claude-3-5-haiku` |
+| Google | `gemini-3-pro`, `gemini-3-flash`, `gemini-2.5-pro`, `gemini-2.5-flash`, `gemini-2.5-flash-lite`, `gemini-2.0-flash`, `gemini-1.5-pro` |
+| Others | `deepseek-chat`, `deepseek-reasoner`, `deepseek-v3`, `deepseek-r1`, `llama-4-scout`, `llama-4-maverick`, `llama-3.1`, `llama-3.3`, `mistral-large`, `mistral-medium`, `codestral`, `devstral`, `qwen3`, `qwen3-coder`, `qwen2.5-coder` |
 
 A preset sets the context window, reserves its output limit (`maxOutputTokens`)
 and picks the token family. The table is static; check `fcg models` or
@@ -207,13 +211,13 @@ A summary must be smaller than what it replaces.
 
 | Area | Exports |
 | --- | --- |
-| Buffer | `ContextGuard` (`add*`, `export`, `exportWithReport`, `compact`, `compactAsync`, `explain`, `explainBudget`, `stats`, `stream`, `snapshot`/`restore`, `on`/`off`), `ContextGuard.forModel`, `planTrim` |
+| Buffer | `ContextGuard` (`add*`, `export`, `exportWithReport`, `compact`, `compactAsync`, `canFit`, `shouldCompact`, `group`, `clearGroup`, `explain`, `explainBudget`, `stats`, `stream`, `snapshot`/`restore`, `on`/`off`), `ContextGuard.forModel`, `planTrim` |
 | Messages | `fitMessages`, `fitMessagesAsync` |
-| Models and tokens | `MODEL_PRESETS`, `resolveModelPreset`, `parseTokenCount`, `createHeuristicEstimator`, `createTokenizerEstimator`, `lexicalCount` |
+| Models and tokens | `MODEL_PRESETS`, `resolveModelPreset`, `parseTokenCount`, `createHeuristicEstimator`, `createTokenizerEstimator`, `lexicalCount`, `truncateContent` |
 | Scoring | `create*Strategy`, `createWeightedStrategy`, `lexicalSimilarity`, `StrategyRegistry` |
 | Summaries | `createExtractiveSummarizer`, `createRollingSummarizer` |
 | State | `guard.serialize()`, `deserialize`, `parseState`, `saveGuard`/`loadGuard`, `MemoryStore`, `JsonFileStore` (`/node`) |
-| Adapters | `toOpenAIMessages`, `toAnthropicPayload`, `toGeminiPayload`, `toMistralMessages`, `from*` readers, `parseTranscript` |
+| Adapters | `toOpenAIMessages`, `toOpenAIVisionMessages`, `toAnthropicPayload`, `toAnthropicVisionPayload`, `toGeminiPayload`, `toMistralMessages`, `from*` readers, `parseTranscript` |
 | CLI | `run`, `parseArgs`, `EXIT_CODES` from `freebuff-context-guard/cli` |
 
 Every export has TSDoc. The HTML reference is published at

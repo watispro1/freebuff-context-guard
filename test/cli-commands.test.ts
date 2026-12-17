@@ -2,7 +2,7 @@ import { spawnSync } from "node:child_process";
 import { mkdtempSync, symlinkSync, writeFileSync } from "node:fs";
 import { tmpdir } from "node:os";
 import { join } from "node:path";
-import { fileURLToPath } from "node:url";
+import { fileURLToPath, pathToFileURL } from "node:url";
 import { describe, expect, it } from "vitest";
 import { UnknownStrategyError, InvalidBudgetError, CliUsageError } from "../src/index.js";
 import { EXIT_CODES, exitCodeFor, helpText, parseArgs } from "../src/cli.js";
@@ -120,13 +120,19 @@ describe("CLI commands", () => {
   it("runs from the CommonJS build and through a symlink", () => {
     expect(fcg(["--version"], "", cjsCli).stdout.trim()).toMatch(/^\d+\.\d+\.\d+$/);
     const link = join(dir, "fcg-link");
-    symlinkSync(cli, link);
+    try {
+      symlinkSync(cli, link);
+    } catch (error) {
+      // Windows without Developer Mode / admin privileges refuses file symlinks.
+      if (process.platform === "win32" && (error as NodeJS.ErrnoException).code === "EPERM") return;
+      throw error;
+    }
     expect(fcg(["--version"], "", link).stdout.trim()).toMatch(/^\d+\.\d+\.\d+$/);
   });
 
   it("does not run when a user script named cli.js imports it", () => {
     const script = join(dir, "cli.mjs");
-    writeFileSync(script, `import ${JSON.stringify(cli)};\nconsole.log("user script ran");\n`);
+    writeFileSync(script, `import ${JSON.stringify(pathToFileURL(cli).href)};\nconsole.log("user script ran");\n`);
     const result = spawnSync(process.execPath, [script, "--version"], { encoding: "utf8", cwd: dir });
     expect(result.stdout.trim()).toBe("user script ran");
     expect(result.status).toBe(0);

@@ -4,6 +4,57 @@ All notable changes to this project are documented here. The format follows
 [Keep a Changelog](https://keepachangelog.com/en/1.1.0/), and this project uses
 [Semantic Versioning](https://semver.org/spec/v2.0.0.html).
 
+## [0.6.0] - 2026-12-16
+
+Minor release. Fully backwards-compatible with 0.5.0 calls and state files.
+
+### Added
+
+- **Atomic item groups in `ContextGuard` (`group`)**: any item can carry a
+  `group` id (for example a tool call id). `planTrim()` keeps or evicts all
+  members of a group together, protects the entire group if any member is
+  protected, and preserves groups through `serialize()` / `fromJSON()`. Added
+  `guard.group(name)` and O(n) `guard.clearGroup(name)`.
+- **Budget headroom and watermarks**:
+  - `guard.canFit(input)` dry-runs whether a token count, text string, or typed
+    item fits inside global, kind, and section budgets without eviction.
+  - `guard.shouldCompact(threshold = 0.85)` checks whether utilization has
+    reached a proactive compaction threshold.
+  - `utilizationWarningThreshold` option and edge-triggered `"budget-warning"`
+    event on `guard.on()` (fires once per upward crossing, resets when below).
+- **Gemini `contents` support in `fitMessages()` / `fitMessagesAsync()`**:
+  auto-detects Gemini `contents` arrays, keeps `functionCall` +
+  `functionResponse` turns atomic, counts `systemInstruction` and media parts,
+  drops leading `model` turns, and inserts Gemini-shaped summaries.
+- **Oversized tool-result truncation in `fitMessages()` (`maxToolResultTokens`)**:
+  optionally shrinks huge OpenAI `tool`, Anthropic `tool_result`, and Gemini
+  `functionResponse` payloads on shallow clones (never mutating caller objects)
+  so the surrounding tool exchange can remain in context.
+- **Anthropic vision adapter (`toAnthropicVisionPayload`)**: exports `image`
+  items as native Anthropic `image` content blocks (`url` or `base64` for
+  `data:` URIs) with captions and merged alternating turns.
+- **Smart `truncateContent()` options**: added `mode` (`"head-tail"`, `"head"`,
+  `"tail"`), `snapToLine`, custom `marker`, and UTF-16 surrogate-pair safety so
+  emoji and astral characters are never split across cuts.
+- **Expanded model presets & custom preset resolution**: added presets for
+  Claude 4.1/4.5/4.6, Gemini 3 Pro/Flash & 2.5 Flash Lite, GPT-5.1/5.2/5-pro,
+  DeepSeek V3/R1, Llama 4 Scout/Maverick, Mistral Medium, Devstral, and Qwen 3
+  / Qwen 3 Coder. `resolveModelPreset(model, customPresets?)` now accepts a
+  caller-supplied preset map.
+- **CLI `fcg count` command & `fcg fit` upgrades**:
+  - `fcg count [file]` estimates tokens, lines, chars, bytes, and optional
+    budget utilization (`--json`, `--strict`).
+  - `fcg fit` supports Gemini `{ systemInstruction, contents }` payloads
+    (`--chat gemini`) and `--max-tool-tokens <n>`.
+
+### Changed
+
+- `ContextGuard.clearSection()` now removes matching items in a single O(n) pass
+  instead of calling `remove()` per item.
+- `isEntryPoint()` in the CLI compares resolved paths case-insensitively on
+  Windows, and CLI tests handle Windows ESM `file://` URLs and symlink
+  permissions cleanly.
+
 ## [0.5.0] - 2026-12-13
 
 Minor release. Every 0.4.0 call keeps working and 0.4.0 state files load

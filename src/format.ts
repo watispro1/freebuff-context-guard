@@ -56,6 +56,51 @@ export interface AnthropicPayload {
   messages: AnthropicChatMessage[];
 }
 
+/** One content block in an Anthropic multimodal message. */
+export type AnthropicContentBlock =
+  | {
+      /** Block type. */
+      type: "text";
+      /** Text content. */
+      text: string;
+    }
+  | {
+      /** Block type. */
+      type: "image";
+      /** Image source (URL or base64 data URI). */
+      source:
+        | {
+            /** Remote URL image source. */
+            type: "url";
+            /** Image URL. */
+            url: string;
+          }
+        | {
+            /** Inline base64 image source. */
+            type: "base64";
+            /** Media type, for example `image/png`. */
+            media_type: string;
+            /** Base64-encoded image payload. */
+            data: string;
+          };
+    };
+
+/** One Anthropic Messages API message carrying text and image blocks. */
+export interface AnthropicVisionMessage {
+  /** Anthropic role: user or assistant. */
+  role: "user" | "assistant";
+  /** Ordered text and image content blocks. */
+  content: AnthropicContentBlock[];
+}
+
+/** Anthropic Messages API multimodal request parts produced by {@link toAnthropicVisionPayload}. */
+export interface AnthropicVisionPayload {
+  /** System prompt, joined from every system message. Empty when none. */
+  system: string;
+  /** Alternating user/assistant messages with content blocks. */
+  messages: AnthropicVisionMessage[];
+}
+
 /** One line header for an item, for example `[file src/a.ts:10-20]`. */
 function header(item: ContextItem): string {
   switch (item.kind) {
@@ -180,6 +225,62 @@ export function toAnthropicPayload(items: readonly ContextItem[]): AnthropicPayl
       push(item.role, item.content);
     } else {
       push("user", render(item));
+    }
+  }
+  return { system: systemParts.join("\n\n"), messages };
+}
+
+/** Parse a `data:<mime>;base64,<data>` URI into an Anthropic image source, else a URL source. */
+function anthropicImageBlock(item: ImageItem): AnthropicContentBlock {
+  const dataUri = /^data:([^;,]+);base64,(.+)$/i.exec(item.url);
+  if (dataUri) {
+    return {
+      type: "image",
+      source: {
+        type: "base64",
+        media_type: item.mediaType ?? dataUri[1]!,
+        data: dataUri[2]!,
+      },
+    };
+  }
+  return {
+    type: "image",
+    source: { type: "url", url: item.url },
+  };
+}
+
+/**
+ * Convert items to an Anthropic Messages API payload with native image blocks.
+ *
+ * System messages are joined into the top-level `system` string. Image items
+ * become Anthropic `image` blocks (`base64` for `data:` URIs, `url` otherwise)
+ * followed by a `text` block when a caption is present. Consecutive messages
+ * with the same role are merged into one content-block array.
+ *
+ * @param items - Items in export order.
+ */
+export function toAnthropicVisionPayload(items: readonly ContextItem[]): AnthropicVisionPayload {
+  const systemParts: string[] = [];
+  const messages: AnthropicVisionMessage[] = [];
+  const push = (role: AnthropicVisionMessage["role"], blocks: AnthropicContentBlock[]): void => {
+    const last = messages[messages.length - 1];
+    if (last && last.role === role) {
+      last.content.push(...blocks);
+    } else {
+      messages.push({ role, content: [...blocks] });
+    }
+  };
+  for (const item of items) {
+    if (item.kind === "message" && item.role === "system") {
+      systemParts.push(item.content);
+    } else if (item.kind === "message" && (item.role === "user" || item.role === "assistant")) {
+      push(item.role, [{ type: "text", text: item.content }]);
+    } else if (item.kind === "image") {
+      const blocks: AnthropicContentBlock[] = [anthropicImageBlock(item)];
+      if (item.content) blocks.push({ type: "text", text: item.content });
+      push("user", blocks);
+    } else {
+      push("user", [{ type: "text", text: render(item) }]);
     }
   }
   return { system: systemParts.join("\n\n"), messages };

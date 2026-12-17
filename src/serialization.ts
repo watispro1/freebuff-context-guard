@@ -54,6 +54,8 @@ export interface SerializedGuardOptions {
   maxOutputTokens?: number;
   /** Per-section sub-budgets, when set. */
   sectionBudgets?: Record<string, number>;
+  /** Utilization ratio in `(0, 1]` that triggers `budget-warning`, when set. */
+  utilizationWarningThreshold?: number;
 }
 
 /** Persisted guard state, schema version 1. */
@@ -173,10 +175,12 @@ export function normalizePersistedItem(raw: unknown, index: number): ContextItem
   const expiresAt = asNumber(raw.expiresAt);
   const addedAt = asNumber(raw.addedAt);
   const section = typeof raw.section === "string" && raw.section.trim().length > 0 ? raw.section : undefined;
+  const group = typeof raw.group === "string" && raw.group.trim().length > 0 ? raw.group : undefined;
   const expiry = {
     ...(expiresAt !== undefined ? { expiresAt } : {}),
     ...(addedAt !== undefined ? { addedAt } : {}),
     ...(section !== undefined ? { section } : {}),
+    ...(group !== undefined ? { group } : {}),
   };
 
   switch (kind) {
@@ -299,6 +303,7 @@ function normalizeOptions(raw: Record<string, unknown>): SerializedGuardOptions 
   }
   const dedupe = options.dedupe === true ? {} : isRecord(options.dedupe) ? (options.dedupe as DedupeOptions) : undefined;
   const reserve = asNumber(options.maxOutputTokens);
+  const warningThreshold = asNumber(options.utilizationWarningThreshold);
   const sectionBudgets: Record<string, number> = {};
   if (isRecord(options.sectionBudgets)) {
     for (const [section, value] of Object.entries(options.sectionBudgets)) {
@@ -325,6 +330,9 @@ function normalizeOptions(raw: Record<string, unknown>): SerializedGuardOptions 
     ...(Object.keys(kindBudgets).length > 0 ? { kindBudgets } : {}),
     ...(reserve !== undefined && reserve > 0 && reserve < maxTokens ? { maxOutputTokens: reserve } : {}),
     ...(Object.keys(sectionBudgets).length > 0 ? { sectionBudgets } : {}),
+    ...(warningThreshold !== undefined && warningThreshold > 0 && warningThreshold <= 1
+      ? { utilizationWarningThreshold: warningThreshold }
+      : {}),
   };
 }
 
@@ -448,6 +456,9 @@ export function stateToGuardOptions(
       ? { maxOutputTokens: state.options.maxOutputTokens }
       : {}),
     ...(state.options.sectionBudgets ? { sectionBudgets: state.options.sectionBudgets } : {}),
+    ...(state.options.utilizationWarningThreshold !== undefined
+      ? { utilizationWarningThreshold: state.options.utilizationWarningThreshold }
+      : {}),
     ...overrides,
   };
 }

@@ -21,7 +21,13 @@ const pkg = JSON.parse(readFileSync(join(root, "package.json"), "utf8"));
 const tsc = join(root, "node_modules", "typescript", "bin", "tsc");
 const npm = process.platform === "win32" ? "npm.cmd" : "npm";
 const dir = mkdtempSync(join(tmpdir(), "fcg-smoke-"));
-const run = (cmd, args, cwd = dir) => execFileSync(cmd, args, { cwd, encoding: "utf8", stdio: ["ignore", "pipe", "pipe"] });
+const run = (cmd, args, cwd = dir) =>
+  execFileSync(cmd, args, {
+    cwd,
+    encoding: "utf8",
+    stdio: ["ignore", "pipe", "pipe"],
+    shell: process.platform === "win32" && /\.cmd$/i.test(cmd),
+  });
 let failed = false;
 const step = (name, fn) => {
   try {

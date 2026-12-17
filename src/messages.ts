@@ -30,7 +30,7 @@ import { clamp01 } from "./scoring/utils.js";
 import { resolveModelPreset } from "./models.js";
 
 /** Wire format of a message array. */
-export type ChatFormat = "openai" | "anthropic";
+export type ChatFormat = "openai" | "anthropic" | "gemini";
 
 /** Options for {@link fitMessages}. */
 export interface FitMessagesOptions<M = unknown> {
@@ -76,6 +76,13 @@ export interface FitMessagesOptions<M = unknown> {
   priority?: (message: M, index: number) => number;
   /** Fixed per-message token overhead (role markers, separators). Default `4`. */
   messageOverhead?: number;
+  /**
+   * Optional token limit for individual tool result payloads (OpenAI `tool`
+   * messages, Anthropic `tool_result` blocks, Gemini `functionResponse` parts).
+   * Oversized tool outputs are truncated on a shallow clone so the surrounding
+   * tool exchange can stay in context instead of being dropped whole.
+   */
+  maxToolResultTokens?: number;
 }
 
 /** Options for {@link fitMessagesAsync}. */
@@ -199,8 +206,34 @@ function contentCost(content: unknown, count: (text: string) => number): { text:
   return { text: parts.join("\n"), fixed };
 }
 
+function geminiParts(message: unknown): Rec[] {
+  if (!isRecord(message) || !Array.isArray(message.parts)) return [];
+  return message.parts.filter(isRecord);
+}
+
+function geminiPartsCost(parts: readonly Rec[]): { text: string; fixed: number } {
+  const texts: string[] = [];
+  let fixed = 0;
+  for (const part of parts) {
+    if (typeof part.text === "string") texts.push(part.text);
+    if (isRecord(part.functionCall)) {
+      texts.push(`${stringify(part.functionCall.name)} ${stringify(part.functionCall.args)}`);
+    }
+    if (isRecord(part.functionResponse)) {
+      texts.push(`${stringify(part.functionResponse.name)} ${stringify(part.functionResponse.response)}`);
+    }
+    if (isRecord(part.fileData) || isRecord(part.inlineData)) {
+      fixed += IMAGE_TOKEN_COST.auto;
+    }
+  }
+  return { text: texts.join("\n"), fixed };
+}
+
 function messageText(message: unknown, count: (text: string) => number): { text: string; fixed: number } {
   if (!isRecord(message)) return { text: stringify(message), fixed: 0 };
+  if (Array.isArray(message.parts)) {
+    return geminiPartsCost(geminiParts(message));
+  }
   const content = contentCost(message.content, count);
   const extras: string[] = [];
   if (typeof message.name === "string") extras.push(message.name);
@@ -234,11 +267,13 @@ function blocks(message: unknown, type: string): Rec[] {
 }
 
 /**
- * Detect the format of a message array: Anthropic when a message carries
- * `tool_use` / `tool_result` blocks, OpenAI otherwise.
+ * Detect the format of a message array: Gemini when messages carry `parts`
+ * arrays, Anthropic when a message carries `tool_use` / `tool_result` blocks,
+ * OpenAI otherwise.
  */
 export function detectChatFormat(messages: readonly unknown[]): ChatFormat {
   for (const message of messages) {
+    if (isRecord(message) && Array.isArray(message.parts)) return "gemini";
     if (blocks(message, "tool_use").length > 0 || blocks(message, "tool_result").length > 0) return "anthropic";
     if (isRecord(message) && (Array.isArray(message.tool_calls) || message.role === "tool" || message.role === "system" || message.role === "developer")) {
       return "openai";
@@ -255,6 +290,8 @@ export function detectChatFormat(messages: readonly unknown[]): ChatFormat {
  *   legacy `function`) messages that follow it.
  * - Anthropic: an assistant message with `tool_use` blocks plus the next
  *   user message when it carries their `tool_result` blocks.
+ * - Gemini: a `model` content with `functionCall` parts plus the next `user`
+ *   content when it carries `functionResponse` parts.
  *
  * @returns Groups as lists of indices into `messages`, in order.
  */
@@ -281,6 +318,15 @@ export function groupToolExchanges(messages: readonly unknown[], format: ChatFor
           group.push((i += 1));
         }
       }
+    } else if (format === "gemini") {
+      if (roleOf(message) === "model") {
+        const calls = geminiParts(message).filter((part) => isRecord(part.functionCall));
+        if (calls.length > 0 && i + 1 < messages.length) {
+          const next = messages[i + 1];
+          const responses = geminiParts(next).filter((part) => isRecord(part.functionResponse));
+          if (responses.length > 0) group.push((i += 1));
+        }
+      }
     } else if (roleOf(message) === "assistant") {
       const ids = new Set(blocks(message, "tool_use").map((block) => block.id).filter((id) => typeof id === "string"));
       if (ids.size > 0 && i + 1 < messages.length) {
@@ -291,6 +337,51 @@ export function groupToolExchanges(messages: readonly unknown[], format: ChatFor
     groups.push(group);
   }
   return groups;
+}
+
+/** Shrink oversized tool results on shallow clones without mutating caller objects. */
+function truncateToolResultMessage<M>(message: M, format: ChatFormat, estimator: TokenEstimator, limit: number): M {
+  if (!isRecord(message)) return message;
+  if (format === "openai" && (roleOf(message) === "tool" || roleOf(message) === "function") && typeof message.content === "string") {
+    const cut = truncateContent(message.content, estimator, limit);
+    return cut.truncated ? ({ ...message, content: cut.content } as M) : message;
+  }
+  if (format === "anthropic" && Array.isArray(message.content)) {
+    let changed = false;
+    const nextBlocks = message.content.map((block) => {
+      if (!isRecord(block) || block.type !== "tool_result") return block;
+      if (typeof block.content === "string") {
+        const cut = truncateContent(block.content, estimator, limit);
+        if (cut.truncated) {
+          changed = true;
+          return { ...block, content: cut.content };
+        }
+      }
+      return block;
+    });
+    return changed ? ({ ...message, content: nextBlocks } as M) : message;
+  }
+  if (format === "gemini" && Array.isArray(message.parts)) {
+    let changed = false;
+    const nextParts = message.parts.map((part) => {
+      if (!isRecord(part) || !isRecord(part.functionResponse)) return part;
+      const serialized = stringify(part.functionResponse.response);
+      const cut = truncateContent(serialized, estimator, limit);
+      if (cut.truncated) {
+        changed = true;
+        return {
+          ...part,
+          functionResponse: {
+            ...part.functionResponse,
+            response: { truncated: true, output: cut.content },
+          },
+        };
+      }
+      return part;
+    });
+    return changed ? ({ ...message, parts: nextParts } as M) : message;
+  }
+  return message;
 }
 
 interface Prepared<M> {
@@ -330,35 +421,52 @@ function prepare<M>(messages: readonly M[], options: FitMessagesOptions<M>): Pre
   if (!Number.isFinite(overhead) || overhead < 0) throw new InvalidBudgetError("messageOverhead must be a non-negative number.");
   const keepLast = options.keepLast ?? 1;
   if (!Number.isInteger(keepLast) || keepLast < 0) throw new InvalidBudgetError("keepLast must be a non-negative integer.");
+  const maxToolResultTokens = options.maxToolResultTokens;
+  if (maxToolResultTokens !== undefined && (!Number.isFinite(maxToolResultTokens) || maxToolResultTokens <= 0)) {
+    throw new InvalidBudgetError(`maxToolResultTokens must be a positive finite number, got ${String(maxToolResultTokens)}.`);
+  }
   const estimator = options.tokenizer ?? createHeuristicEstimator({ model: family });
   const count = (text: string): number => (text.length === 0 ? 0 : estimator.count(text));
+  const detected = detectChatFormat(messages);
   const format = options.format === undefined || options.format === "auto"
-    ? (options.system !== undefined ? "anthropic" : detectChatFormat(messages))
+    ? (detected === "gemini" ? "gemini" : options.system !== undefined ? "anthropic" : detected)
     : options.format;
-  if (format !== "openai" && format !== "anthropic") throw new InvalidItemError(`Unknown chat format "${String(options.format)}".`);
+  if (format !== "openai" && format !== "anthropic" && format !== "gemini") {
+    throw new InvalidItemError(`Unknown chat format "${String(options.format)}".`);
+  }
 
-  const perMessage = messages.map((message) => {
+  const workingMessages = maxToolResultTokens !== undefined
+    ? messages.map((message) => truncateToolResultMessage(message, format, estimator, maxToolResultTokens))
+    : messages;
+
+  const perMessage = workingMessages.map((message) => {
     const { text, fixed } = messageText(message, count);
     return { text, tokens: overhead + count(roleOf(message)) + count(text) + fixed };
   });
-  const groups: Group[] = groupToolExchanges(messages, format).map((indices) => {
-    const first = messages[indices[0]!];
+  const groups: Group[] = groupToolExchanges(workingMessages, format).map((indices) => {
+    const first = workingMessages[indices[0]!];
     const role = toRole(roleOf(first));
+    const isToolResultTurn = blocks(first, "tool_result").length > 0
+      || geminiParts(first).some((part) => isRecord(part.functionResponse));
     return {
       indices,
       role,
       tokens: indices.reduce((sum, index) => sum + perMessage[index]!.tokens, 0),
       text: indices.map((index) => perMessage[index]!.text).join("\n"),
       isSystem: role === "system",
-      isUser: role === "user" && blocks(first, "tool_result").length === 0,
+      isUser: role === "user" && !isToolResultTurn,
     };
   });
-  const system = options.system !== undefined ? contentCost(options.system, count) : undefined;
+  const system = options.system !== undefined
+    ? (isRecord(options.system) && Array.isArray(options.system.parts)
+        ? geminiPartsCost(geminiParts(options.system))
+        : contentCost(options.system, count))
+    : undefined;
   const systemTokens = system ? overhead + count(system.text) + system.fixed : 0;
   const registry = new StrategyRegistry(createBuiltInStrategies({ weights: options.weights }));
   const strategy = registry.resolve(options.strategy ?? "recency-role");
   return {
-    messages,
+    messages: workingMessages,
     format,
     groups,
     estimator,
@@ -438,9 +546,9 @@ function plan<M>(prepared: Prepared<M>, budget: number): Plan {
     origin: "export",
   });
   const keptGroups = new Set(items.filter((item) => trim.keptIds.has(item.id)).map((item) => Number(item.id.slice(1))));
-  // Anthropic: the first non-system turn must be a user turn. Drop leading
-  // unprotected assistant groups that the trim left at the front.
-  if (format === "anthropic") {
+  // Anthropic and Gemini: the first non-system turn must be a user turn. Drop
+  // leading unprotected assistant/model groups that the trim left at the front.
+  if (format === "anthropic" || format === "gemini") {
     for (let index = 0; index < groups.length; index += 1) {
       if (!keptGroups.has(index) || groups[index]!.isSystem) continue;
       if (groups[index]!.role !== "assistant" || items[index]!.pinned) break;
@@ -598,7 +706,9 @@ export async function fitMessagesAsync<M>(
       return result(prepared, first);
     }
     const content = prefix + truncateContent(text, prepared.estimator, room).content;
-    const message = { role, content } as M;
+    const message = (prepared.format === "gemini"
+      ? { role: "user", parts: [{ text: content }] }
+      : { role, content }) as M;
     let at = 0;
     if (prepared.format === "openai") {
       while (at < messages.length && fitted.kept.has(at) && roleOf(messages[at]) === "system") at += 1;

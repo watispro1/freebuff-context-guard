@@ -164,7 +164,7 @@ describe("model presets", () => {
   it("resolves ids by longest prefix and parses budgets", () => {
     expect(resolveModelPreset("gpt-4o-mini-2024-07-18")?.name).toBe("gpt-4o-mini");
     expect(resolveModelPreset("anthropic/claude-sonnet-4-20250514")?.contextWindow).toBe(200_000);
-    expect(resolveModelPreset("claude-sonnet-4.5")?.name).toBe("claude-sonnet-4");
+    expect(resolveModelPreset("claude-sonnet-4.5")?.name).toBe("claude-sonnet-4-5");
     expect(resolveModelPreset("unknown-model")).toBeUndefined();
     expect(parseTokenCount("128k")).toBe(128_000);
     expect(parseTokenCount("1.5m")).toBe(1_500_000);
