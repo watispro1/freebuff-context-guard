@@ -55,7 +55,7 @@ jobs:
             const row = (k) => `| ${k} | ${s[k].pct}% | ${s[k].covered}/${s[k].total} |`;
             console.log(["| metric | % | covered |", "| --- | --- | --- |", ...["lines","statements","functions","branches"].map(row)].join("\n"));
           ' >> "$GITHUB_STEP_SUMMARY"
-      - uses: actions/upload-artifact@v4
+      - uses: actions/upload-artifact@v7
         if: always()
         with:
           name: coverage
