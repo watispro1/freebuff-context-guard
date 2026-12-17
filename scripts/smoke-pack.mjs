@@ -41,7 +41,9 @@ const step = (name, fn) => {
 
 try {
   const packed = JSON.parse(run(npm, ["pack", "--json", "--pack-destination", dir], root));
-  const tarball = join(dir, packed[0].filename);
+  const filename = Array.isArray(packed) ? packed[0]?.filename : packed?.filename;
+  if (!filename) throw new Error(`npm pack --json returned no filename: ${JSON.stringify(packed)}`);
+  const tarball = join(dir, filename);
   writeFileSync(join(dir, "package.json"), JSON.stringify({ name: "fcg-smoke", private: true, version: "0.0.0" }));
   run(npm, ["install", "--no-audit", "--no-fund", "--no-package-lock", "--ignore-scripts", tarball]);
 
